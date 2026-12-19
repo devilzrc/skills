@@ -1,0 +1,4 @@
+interface:
+  display_name: "跨会话进度"
+  short_description: "打开任务进度菜单，选择续接、查看、列出任务或整理当前会话"
+  default_prompt: "$session-progress"

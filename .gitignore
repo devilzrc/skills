@@ -1,0 +1,21 @@
+# Project-local state and credentials
+.scratch/
+.agents/
+.codex/
+.gemini/
+.codebase-memory/
+.env
+.env.*
+*.pem
+*.key
+*.bak
+*.log
+
+# Dependencies and local artifacts
+node_modules/
+coverage/
+dist/
+*.tgz
+*.zip
+.DS_Store
+Thumbs.db

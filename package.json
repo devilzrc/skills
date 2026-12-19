@@ -1,0 +1,28 @@
+{
+  "name": "devilzrc-skills",
+  "version": "0.1.10",
+  "private": true,
+  "description": "A collection of agent skills for Codex and Antigravity.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devilzrc/skills.git"
+  },
+  "type": "module",
+  "bin": {
+    "session-progress": "./skills/session-progress/scripts/install.mjs"
+  },
+  "files": [
+    "install.mjs",
+    "install.cmd",
+    "update.cmd",
+    "skills/",
+    "docs/",
+    "README.en.md"
+  ],
+  "engines": {
+    "node": ">=18.3.0"
+  },
+  "scripts": {
+    "test": "node --test test/workflow.test.mjs"
+  }
+}
