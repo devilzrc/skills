@@ -81,8 +81,11 @@ const firstMessageRule = previousMenuRule
   .replace(/仅对确认在启用后新开.*?发起会话不建档。/, '确认是启用后新开的主会话后，无论首条消息类型，都在处理首个用户消息前按 Skill 建立progress文档并同步会话名。session:null只表示没有绑定记录，不表示可以跳过新会话建档。')
   .replace('明确只读、不留档或子代理跳过写入。', '用户明确要求不留档或当前为子代理时跳过写入。')
   .replace('首条实质任务按 Skill 规则自动建档。', '首轮按 Skill 规则自动建档并同步会话名。');
-const rule = firstMessageRule.replace('用 capture current session --history 逐页核对未处理记录，保存时带 --through。',
+const desktopRule = firstMessageRule.replace('用 capture current session --history 逐页核对未处理记录，保存时带 --through。',
   '按 Skill 核对历史。Codex 桌面端有 read_thread 时优先用 --codex-app 建档或续接，调用 set_thread_title 后回读标题，保存进度用 --app-turn。其他 Codex 环境用 capture current session --history 和 --through。');
+const scopeMenu = text => text.replace('sp-capture-all 仍限新会话首条请求。',
+  'sp-list 和 sp-capture-all 用选项选择范围，列出会话名和进度状态。sp-capture-all 可在已有主会话发起，排除当前会话，保留原绑定，确认后才补录。');
+const rule = scopeMenu(desktopRule);
 
 function check(ok, message) {
   if (!ok) {
@@ -121,15 +124,16 @@ const previousAntigravityRule = userRule(firstMessageRule)
   .replace('Codex 整理当前会话、压缩恢复和每轮保存前用 capture current session --history 逐页核对未处理记录，保存时带 --through。',
     '只用本次可信 Hook 提供的 --ag 标识自动建档，按 Skill 回查和保存。侧栏由用户改名。Stop 提醒只补查一次，不另建任务。');
 
-const antigravityRule = previousAntigravityRule.replace('侧栏由用户改名。',
+const titleRule = previousAntigravityRule.replace('侧栏由用户改名。',
   '脚本通过 ConversationService 同步并回读当前主会话标题。未确认时保留进度并说明，按 Skill 仅重试标题同步。');
+const antigravityRule = scopeMenu(titleRule);
 
 // Accept only exact managed blocks on upgrade.
-const priorBlocks = [firstMessageRule, previousMenuRule, menuRule, resumeRule, historyRule, checkSaveRule, savedRule];
+const priorBlocks = [desktopRule, firstMessageRule, previousMenuRule, menuRule, resumeRule, historyRule, checkSaveRule, savedRule];
 const managedBlocks = [rule, ...priorBlocks, ...priorBlocks.map(block => block
   .replace('session:null只表示没有绑定记录，', '').replace('，新会话按 Skill 验证后建档。','。')),
   compactRule, previousTurnRule, previousRule, previousRule.replace('“继续1”', '“继续351”')];
-const knownBlocks = [...new Set([antigravityRule, previousAntigravityRule, ...managedBlocks, ...managedBlocks.map(userRule)])];
+const knownBlocks = [...new Set([antigravityRule, titleRule, previousAntigravityRule, ...managedBlocks, ...managedBlocks.map(userRule)])];
 
 function planRule(file, remove, template) {
   const exists = fs.existsSync(file);

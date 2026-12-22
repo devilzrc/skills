@@ -1,14 +1,14 @@
 # Session Progress
 
-[All skills](../README.en.md) · [简体中文](session-progress.md) · [Skill source](../skills/session-progress/SKILL.md)
+[All skills](../README.en.md) · [简体中文](session-progress.md) · [Quick start](../skills/session-progress/README.en.md) · [Skill source](../skills/session-progress/SKILL.md)
 
-Keep decisions, constraints and next steps locally. Open a chat in **the same project folder** and replace `1` with your task number.
+Session Progress keeps [key facts and their history](#key-facts-and-history) locally, including decisions, reasons, constraints, corrections, verification results and next steps. Open a chat in **the same project folder** and replace `1` with your task number.
 
 | Goal | Send in chat | Result |
 | --- | --- | --- |
 | Continue working | `Resume 1. What still needs testing?` | The agent reads the latest checkpoint before answering. A new chat gets a suffix |
 | Just read | `Show progress for 1` | No writes, rename or new number |
-| Find a number | `$sp-list` in Codex or `/sp-list` in Antigravity | Lists active tasks in this checkout |
+| Find a number | `$sp-list` in Codex or `/sp-list` in Antigravity | Choose Unarchived, Archived or Recycled to see names and progress |
 | Add an older chat | Say `capture current session` in the **original chat** | Saves that discussion and reuses any existing number |
 
 ## Contents
@@ -40,13 +40,9 @@ Double-click **`install.cmd`**, choose a scope and wait for the result. **Draggi
 
 ### Install with an AI prompt
 
-Send this to an agent that can access GitHub and run local commands.
+Copy the prompt for [Session Progress only](../skills/session-progress/README.en.md#install-session-progress-only) or [all skills in the repository](../README.en.md#install-all-skills-with-ai).
 
-```text
-Use the skill’s installer to install only https://github.com/devilzrc/skills/tree/main/skills/session-progress
-```
-
-The [all-skills prompt](../README.en.md#install-all-skills-with-ai) selects the entire repository. For either prompt, the agent should run the repository’s `install.mjs` or the skill’s `scripts/install.mjs` without scope flags, show the menu and wait for your choice. Offline, replace the link with the extracted path. Use the local package if you need that exact version.
+From the repository root, the agent should run `node skills/session-progress/scripts/install.mjs` for Session Progress alone or `node install.mjs` for all skills. In either case, the agent should show the menu and wait for you to choose a global or project installation. To work offline or install a specific version, replace the link with the extracted package path.
 
 ### macOS and Linux shell installation
 
@@ -147,15 +143,23 @@ Use the **chat input**. For the menu, select `$session-progress` or `/session-pr
 | Goal | Codex | Antigravity | Example or condition |
 | --- | --- | --- | --- |
 | Read a checkpoint | `$sp-view 1` | `/sp-view 1` | `Show progress for 1` also works on archives without restoring them |
-| List tasks | `$sp-list` | `/sp-list` | Add a title keyword, `archive` or `recycle` |
+| List chats | `$sp-list` | `/sp-list` | Choose Unarchived, Archived or Recycled. Optionally filter chats by title |
 | Resume | `$sp-resume 1` | `/sp-resume 1` | `Resume 1` or `Resume the export investigation` |
 | [Capture this chat](#capture-current-session) | `$sp-capture` | `/sp-capture` | Say `capture current session` in the original chat |
 | [Rename](#rename-a-chat-and-sync-progress) | `$sp-rename` | `/sp-rename` | Append a name. The number stays |
 | [Recover recycled work](#archiving-restoring-and-deleting-chats) | `$sp-resume recycle` | `/sp-resume recycle` | In a new chat select by title and date. Recovery assigns a new ID |
-| [Bulk capture](#capture-all-sessions) | `$sp-capture-all` | `/sp-capture-all` | `Capture all sessions` must be the first request in a new main chat |
+| [Bulk capture](#capture-all-sessions) | `$sp-capture-all` | `/sp-capture-all` | In the current main chat, choose Unarchived or Archived and confirm the selection |
 | [Renumber](#renumber-sessions) | `$sp-renumber` | — | `Renumber sessions` previews the changes before confirmation |
 
-You can omit the number with `sp-view` and `sp-resume`. They prefer the current binding, otherwise they search active tasks in the checkout. A single match proceeds immediately. With multiple matches, select the actual task number. **Use `sp-list` just to browse.**
+You can omit the number with `sp-view` and `sp-resume`. They prefer the current binding, otherwise they search unarchived tasks in the checkout. A single match proceeds immediately. With multiple matches, select the actual task number. **Use `sp-list` just to browse.**
+
+### Choose which chats to show
+
+Select the command, then pick a scope. No extra arguments are needed. If the client has no clickable options, reply with the menu number. **Unarchived** and **Archived** are separate lists. An unarchived chat may still be running.
+
+The list shows each main chat in this client and checkout, its title, whether it has a checkpoint and its number if available. The agent checks the chat ID and local file, marking uncertain matches for review. Without access to the client list, only locally tracked tasks can be shown.
+
+Only `sp-list` offers **Recycled**. These checkpoints already exist. Find them by title and recycling date after the original chats have been deleted.
 
 ### Example of resuming by number
 
@@ -238,22 +242,22 @@ On macOS and Linux use `node "$HOME/.agents/skills/session-progress/scripts/prog
 
 | Linked chats | Location | How to find it |
 | --- | --- | --- |
-| At least one active | `active/` | `Resume 1` |
-| All remaining chats archived | `archive/` | `sp-list archive`, then view or resume by number |
+| At least one unarchived | `active/` | `Resume 1` |
+| All remaining chats archived | `archive/` | Choose Archived in `sp-list`, then view or resume by number |
 | Codex confirms all chats deleted | `recycle/` | `sp-view recycle` to inspect, `sp-resume recycle` in a new chat to recover |
-| Uncertain state and no known active chat | Unchanged | Wait for the next check |
+| Uncertain state and no known unarchived chat | Unchanged | Wait for the next check |
 
 Select recycled records by **title and recycling time**. Another task may already use the old number. Recovery assigns a new number and keeps checkpoints, history and evidence. It cannot restore deleted chats. Recycled folders remain until you remove them. Only remove individual folders you no longer need. Keep the `.sessions/` index.
 
-Status checks read metadata only. Codex requires trusted hooks, missing files in both active and archived storage and repeated App Server confirmation to infer deletion. [Closing the client](https://learn.chatgpt.com/docs/hooks#sessionend) only triggers a check. Antigravity checks its index after a reviewed save or bulk capture. A missing record leaves deletion unconfirmed. The watcher exits after about 30 idle minutes.
+Status checks read metadata only. Codex requires trusted hooks, missing files in both unarchived and archived storage and repeated App Server confirmation to infer deletion. [Closing the client](https://learn.chatgpt.com/docs/hooks#sessionend) only triggers a check. Antigravity checks its index after a reviewed save or bulk capture. A missing record leaves deletion unconfirmed. The watcher exits after about 30 idle minutes.
 
 ### Capture all sessions
 
-**In the target checkout, select `sp-capture-all` as the first message of a new main chat.** That chat remains unnumbered and dedicated to the batch. Resume or recover tasks in another chat.
+**Select `sp-capture-all` in any current main chat, including an existing one.** The current chat is excluded. Its number, title and progress stay unchanged. Both clients must be able to verify the chat’s identity. Antigravity uses the trusted hook ID for that chat.
 
-1. **Check scope.** Preview idle, unbound main chats from this client and checkout. Codex includes archives by default. In Antigravity, explicitly request `/sp-capture-all include archived` in the first message to include them. `active` counts all unarchived chats. `counts.create` counts eligible chats.
+1. **Choose a scope.** Pick Unarchived or Archived. The preview lists only that group, with titles, checkpoint status, numbers and eligibility. Only idle, unbound main chats without checkpoints can be selected. Chats with unknown archive status are skipped.
 2. **Select and confirm.** A binding uses the native chat ID. A numbered title alone proves nothing. Exclude older tasks with no native ID manually. Preview creates no checkpoints. Only confirmed chats are read, up to five at a time. Subagents, busy chats, pending approvals, uncertain states and changed chats are skipped.
-3. **Check totals.** Review saved, skipped and failed counts. Temporarily unarchiving a Codex chat for renaming needs separate consent. `title-pending` means the checkpoint was saved. If you see `archive-pending`, stop and verify archive state. Preview newly idle chats from another new chat.
+3. **Check totals.** Review saved, skipped and failed counts. Temporarily unarchiving a Codex chat for renaming needs separate consent. `title-pending` means the checkpoint was saved. If you see `archive-pending`, stop and verify archive state. After the batch finishes, you can preview again in the same chat.
 
 **Antigravity** shows which titles will get a `[number]` prefix. After confirmation, the agent saves each checkpoint, syncs the title and reads it back. Archived chats stay archived. For local capture only, use `/sp-capture-all capture only, keep titles`. If the service is unavailable or readback fails, say “Retry only the pending titles” in the same batch chat.
 

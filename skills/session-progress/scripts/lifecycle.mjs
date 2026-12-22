@@ -73,7 +73,7 @@ export function readOnlyTurn(event) {
     }
     const text = request.trim();
     return explicitReadOnlyRequest(text) ||
-      /^(?:[/$]sp-(?:list|view)(?:\s|$)|\[\$sp-(?:list|view)\]\(|(?:只|仅)?(?:查看进度|列出任务)(?:\s|\d|$))/i.test(text) ||
+      /^(?:[/$]sp-(?:list|view|capture-all)(?:\s|$)|\[\$sp-(?:list|view|capture-all)\]\(|(?:只|仅)?(?:查看进度|列出任务)(?:\s|\d|$)|整理所有会话|capture all sessions\b)/i.test(text) ||
       /^(?:(?:本次|本轮|此次)(?:对话)?)?(?:不留档|不要记录|禁止保存|禁止写入)|^(?:no[- ]record|do not (?:save|record))\b/i.test(text);
   } catch {
     return false;

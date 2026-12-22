@@ -127,7 +127,7 @@ export function listRecycled(ctx) {
     const item = JSON.parse(read(metadata));
     const file = ctx.checkPath(path.join(dir,'progress.md'));
     if (workspaceKey(item.workspace) === ctx.workspace && keyFormat.test(item.key) && fs.existsSync(file)) {
-      items.push({ key:item.key, title:item.title, recycledAt:item.recycledAt,
+      items.push({ key:item.key, title:item.title, hasProgress:true, recycledAt:item.recycledAt,
         file, recycled:true });
     }
   }

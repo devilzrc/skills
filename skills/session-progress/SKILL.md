@@ -13,13 +13,13 @@ description: "For 继续1 or resume 1 with a follow-up, load the checkpoint befo
 
 1. 首次接手、绑定不明或压缩后，按[运行环境](#运行环境)在原工作目录执行只读的 `capture current session`。有绑定就读完整快照、有效关键记录及最新 `rev`。输出截短时按 `file` 分段读完。读取或续接返回 `reviewPending:true` 时，先遵守本轮读写限制，允许写入才[复核精简结果](references/checkpoints.md#精简后复核)。
 2. 按下表从上到下处理本次请求。用户选择菜单或快捷命令时读[快捷命令表](references/shortcuts.md)。只选主 Skill 时展示菜单。举例、引用或询问用法不触发对应操作。
-3. 压缩恢复时，返回 `batch:true` 的发起会话先查[批次状态](references/capture-all.md#中断后继续)。已绑定任务先[增量回查](#增量回查)，补齐遗漏的决定。正常恢复直接继续，不重做已完成步骤。
+3. 压缩恢复时，若在整理一批会话或查询返回 `batch:true`，先查[批次状态](references/capture-all.md#中断后继续)。正常任务先[增量回查](#增量回查)，补齐遗漏的决定。正常恢复直接继续，不重做已完成步骤。
 
 | 请求或状态 | 动作 |
 | --- | --- |
 | 禁止写入或不留档 | 跳过建档、改名和保存。要求续接时仅用 `read` 读取。 |
-| 查看进度、`sp-view`、`sp-list` | 只读，含选择、翻页、最终回复及 Stop 检查。 |
-| “整理所有会话”、`capture all sessions`、`sp-capture-all` | 仅新主会话首条请求可按[批量流程](references/capture-all.md)预览。发起方和后续确认都不建档、续接、改名或单独保存。已有聊天提示另开会话。 |
+| 查看进度、`sp-view`、`sp-list` | 只读，含选择、翻页、最终回复及 Stop 检查。`sp-list` 用[范围菜单](references/shortcuts.md#选择范围)选择未归档、归档或回收，列出会话名和是否有进度。 |
+| “整理所有会话”、`capture all sessions`、`sp-capture-all` | 新旧主会话均可发起。用[范围菜单](references/shortcuts.md#选择范围)选未归档或归档，按[批量流程](references/capture-all.md)预览和确认。排除当前会话，保留其原绑定。批量操作期间不给发起方建档、续接、改名或另存摘要。 |
 | 归档、回收或重新编号会话 | 先读[会话管理](references/session-management.md)。回收资料不用旧号。换号仅限本地 Codex，明确请求才预览，确认映射后才能应用。 |
 | “继续1”“继续 1”或 `resume 1` | 按原编号执行 `resume 1`，有后缀原样传入。数字指工单或步骤时不续接。只查看用 `read 1`。 |
 | “继续某主题”或“继续” | `list "关键词"` 或 `list`。唯一匹配按 task 续接，多项让用户选，零项提示核对工作副本或编号。 |
@@ -52,7 +52,7 @@ description: "For 继续1 or resume 1 with a follow-up, load the checkpoint befo
 
 ## Codex 桌面端
 
-1. 用当前进程 `CODEX_THREAD_ID` 调用 `read_thread`，带 `includeTurns:true, turnLimit:2, includeOutputs:false`。核对 thread.id、kind=codex、hostId=local、活跃主会话及工作副本。自动建档还须可信 startup 或客户端首轮证明，首屏仅有一个进行中的首轮且没有更多页。
+1. 用当前进程 `CODEX_THREAD_ID` 调用 `read_thread`，带 `includeTurns:true, turnLimit:2, includeOutputs:false`。核对 thread.id、kind=codex、hostId=local、当前主会话的 status.type=active 和工作副本。自动建档还须可信 startup 或客户端首轮证明，首屏仅有一个进行中的首轮且没有更多页。
 2. 只有 `start --auto`、`resume`（含 `--recycle KEY`）和标题命令加 `--codex-app` 前缀，例如 `--codex-app resume 1`。标准输入传本次 `read_thread` 元数据 JSON。保留 thread 的 id、kind、hostId、cwd、createdAt、status、title 及已有父级、来源、临时和归档标记，page 的 hasMore、nextCursor，turns 每轮的 id、status、completedAt。排除 preview、items 和正文。不可编造或使用粘贴的身份数据。
 3. 建档、续接、首次补录或需同步标题时，用最新元数据执行 `--codex-app capture current session --rev 最新rev --sync-title`。指名改名时用 `--rename "新名称"` 替换 `--sync-title`。若 `titlePending:true`，核对原名和编号后对同一 threadId 调用 `set_thread_title`，传返回的完整 title。用 `read_thread` 回读。仅在 ID、工作副本、标题一致时，用新元数据重跑同一标题命令，确认 `titlePending:false` 并取新 rev。工具缺失、并发改名或回读失败时保留进度并报告，不覆盖。
 4. 回查用 `read_thread` 从最新轮次往前读，按 page.nextCursor 传 `cursor`，按各轮 nextItemCursor 传 `itemCursor`。首次读到最早记录，之后读到并包含上次 `appTurn` 整轮。按时间正序核对公开消息，按需核实工具结果，排除内部思考。

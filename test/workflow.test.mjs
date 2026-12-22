@@ -1197,20 +1197,21 @@ test('Antigravity never writes foreign, archived, conflicting or concurrently ed
 
 test('Antigravity bulk sync numbers only confirmed chats and preserves the archive flag',agTest,async t=>{
   const {invoke,calls,titles,add,id,cmd,append,db,options}=await agTitleFixture(t);
-  add(2);
+  add(2,{archived:1});
   add(3,{archived:1});
   add(4);
   titles.set(id(2),'Chat 2');
   options.respond=chat=>{
+    chat.annotations.archived=chat.id!==id(1);
     if (chat.id===id(3)) {
-      chat.annotations.archived=true;
       chat.state.summary='Chat 3';
     }
   };
-  const args=[...bulk,'--sync-titles','--include-archived'];
+  const args=[...bulk,'--sync-titles','--archive'];
   const plan=await invoke(1,args);
   assert.equal(plan.localOnly,false);
-  assert.equal(plan.rows.length,3);
+  assert.equal(plan.rows.length,2);
+  assert.ok(plan.rows.every(row=>row.archived && row.hasProgress===false));
   append(1,2,'confirm two chats including the archive');
   const selected=['Chat 2','Chat 3'].map(title=>plan.rows.find(x=>x.title===title));
   await invoke(1,[...args,...selected.flatMap(x=>['--confirm',x.key])]);
@@ -1224,7 +1225,7 @@ test('Antigravity bulk sync numbers only confirmed chats and preserves the archi
   for (const [i,n] of [2,3].entries()) {
     const saved=cmd(n,...capture);
     assert.equal(saved.title,'['+result[i].task+'] Chat '+n);
-    assert.equal(saved.archived,n===3);
+    assert.equal(saved.archived,true);
     assert.match(read(saved.file),/保留进度/);
     assert.equal(titles.get(id(n)),saved.title);
     const requests=calls.filter(c=>c.body.conversationId===id(n));
@@ -1286,7 +1287,9 @@ test('Antigravity bulk verifies a lost response without a second write or a new 
   const args=[...bulk,'--sync-titles'];
   const {rows}=await invoke(1,args);
   const a=rows.find(x=>x.title==='Chat 2').key;
-  const b=rows.find(x=>x.title==='Chat 3').key;
+  const unbound=rows.find(x=>x.title==='[99] Chat 3');
+  assert.equal(unbound.hasProgress,false);
+  const b=unbound.key;
   await invoke(1,[...args,'--confirm','all']);
   const page=await invoke(1,[...args,'--read',a,'--read',b]);
   options.respond=(chat,method)=>{
@@ -1504,9 +1507,11 @@ test('Antigravity preview uses the -1 metadata row, excludes children and never 
   add(6,{busy:1});add(7,{archived:null});add(8);
   db.prepare('INSERT INTO conversations_fts VALUES (?,-1,1)').run(id(8));
   const preview=batch();
-  assert.equal(preview.rows.length,1);
+  assert.equal(preview.rows.length,2);
   assert.equal(preview.archived,1);
-  assert.equal(preview.active,2);
+  assert.equal(preview.unarchived,2);
+  assert.equal(preview.scope,'unarchived');
+  assert.equal(preview.rows.find(r=>r.title==='Chat 6').action,'busy');
   assert.equal(preview.counts.unknown,2);
   assert.equal(preview.counts.busy,1);
   assert.equal(preview.rows[0].title,'Chat 2');
@@ -1515,7 +1520,7 @@ test('Antigravity preview uses the -1 metadata row, excludes children and never 
   runAs(4,['start','child'],{error:/主会话/});
   runAs(5,['start','other'],{error:/工作副本/});
   append(1,2,'confirm');
-  runAs(1,['capture','all','sessions'],{error:/第一条/});
+  assert.deepEqual(batch().rows,preview.rows);
   runAs(1,[...bulk,'--read',preview.rows[0].key],{error:/--confirm/});
   batch('--confirm',preview.rows[0].key);
   const [row]=batch('--read',preview.rows[0].key);
@@ -1592,16 +1597,19 @@ test('Antigravity freezes pages and resumes just the confirmed subset after inte
   assert.equal(cmd(number(omitted),...capture).session,null);
 });
 
-test('Antigravity can include archived chats explicitly and skips a changed preview',agTest,t=>{
+test('Antigravity archive-only capture skips a changed preview',agTest,t=>{
   const {add,batch,flag,apply,append,db,id}=agFixture(t);
-  add(2,{archived:1});add(3);add(4);add(5);
-  const option='--include-archived';
+  for (const n of [2,3,4,5]) {
+    add(n,{archived:1});
+  }
+  add(6);
+  const option='--archive';
   const plan=batch(option);
   assert.equal(plan.rows.length,4);
   batch(option,'--confirm','all');
   const read=batch(option,...plan.rows.flatMap(x=>['--read',x.key]));
   assert.ok(read.every(x=>x.ticket));
-  flag(3,1);
+  flag(3,0);
   append(4,2,'new turn');
   db.prepare('UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?').run(id(5));
   const rows=read.map(x=>({ticket:x.ticket,summary:'saved'}));
@@ -1726,6 +1734,7 @@ test('automatic lifecycle detaches every task index before manual cleanup', t=>{
   set(ids[1],'delete');
   assert.deepEqual(sync(),[{task:1,from:'archive',to:'recycle'}]);
   const [item]=command('','list','--recycle');
+  assert.equal(item.hasProgress,true);
   const kept=command('','read','--recycle',item.key);
   assert.ok(kept.recycled);
   assert.ok(read(kept.file).includes('evidence'));
@@ -1886,7 +1895,15 @@ test('shortcut menus use the correct client directories and follow the main inst
     const link = guide.match(/\[session-progress\]\(([^)]+)\)/)[1];
     assert.equal(fs.realpathSync(path.resolve(folder, link)), path.join(skills, 'session-progress/SKILL.md'));
     assert.ok(read(path.join(folder, 'agents/openai.yaml')).includes('$' + name));
+    if (name === 'sp-list') {
+      assert.match(guide,/点选.*未归档、归档、回收.*会话名.*进度/);
+    }
+    if (name === 'sp-capture-all') {
+      assert.match(guide,/已有主会话.*点选.*未归档、归档.*会话名.*进度/);
+      assert.doesNotMatch(guide,/包含归档|回收|首条|首句/);
+    }
   }
+  assert.doesNotMatch(read(path.join(dir,'AGENTS.md')), /sp-capture-all 仍限新会话|整理所有会话”仅限/);
   assert.match(install(dir), /无需修改/);
   install(dir, '--uninstall');
   assert.deepEqual(fs.readdirSync(skills), []);
@@ -3352,6 +3369,7 @@ test('Codex Stop skips verified read-only turns without changing progress or sil
   const user=text=>({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}});
   const log=(...lines)=>fs.writeFileSync(file,lines.map(x=>JSON.stringify(x)+'\n').join(''));
   for(const prompt of ['$sp-view 1','[$sp-list](file:///skills/sp-list/SKILL.md)','查看进度 1','本次不留档',
+      '$sp-capture-all','整理所有会话',
       'Show progress for 1','Show progress for 1-2.','Do not keep a record of this chat']){
     log(start,user(prompt),{type:'response_item',payload:{type:'message',role:'assistant',content:[]}});
     assert.deepEqual(check(),{});
@@ -3426,9 +3444,9 @@ test('legacy previews require explicit keys when the full selection is unknown',
   const {rows:[{key}]} = json(progress(dir,...bulk));
   const folder = path.join(dir,'.scratch/session-progress-batches');
   const file = path.join(folder,fs.readdirSync(folder).find(name=>name.endsWith('.json')));
-  const {opening} = jsonFile(file);
   const legacyRoot = process.platform === 'win32' ? dir[0].toLowerCase()+dir.slice(1) : dir;
   const hash = text => createHash('sha256').update(text).digest('hex').slice(0,20);
+  const opening = hash('controller\0first-controller');
   const legacyKey = hash(JSON.stringify([legacyRoot,'main',null,false]));
   assert.notEqual(legacyKey,key);
   fs.writeFileSync(file,JSON.stringify({opening,keys:[legacyKey]}));
@@ -3447,24 +3465,78 @@ test('legacy previews require explicit keys when the full selection is unknown',
   assert.equal(fs.readdirSync(folder).filter(name=>name.endsWith('.json')).length,1);
 });
 
-test('capture all sessions requires a new unbound caller, including when an older chat has no number', t => {
+test('Codex lists per-chat progress by archive state and keeps a bound batch caller intact', t => {
   const dir = fixture(t);
   install(dir);
-  batchFixture(dir, [
+  const file = batchFixture(dir, [
     {id:'old', existing:true, name:'Old chat'},
-    {id:'bound', name:'Original'},
-    {id:'other', name:'Eligible'},
+    {id:'bound', existing:true, name:'Original', messages:['current request']},
+    {id:'other', name:'Eligible', messages:['content']},
+    {id:'archive', name:'Archive', archived:true, messages:['old content']},
+    {id:'child', name:'Child', parentThreadId:'bound'},
   ]);
-  run(dir, [entry, ...bulk], { error: /新会话/ });
-  run(dir, [entry, ...bulk], { thread:'old', error: /新会话/ });
-  openThread(dir, 'bound', 'start', 'Original');
-  run(dir, [entry, ...bulk], { thread:'bound', error: /新会话/ });
-  run(dir, [entry, ...bulk, '--read', 'fake'], { thread:'old', error: /预览/ });
-  assert.equal(openThread(dir, 'old', ...capture, '--title', 'Old chat', '--summary', 'Only this').session, 2);
+  run(dir,[entry,...bulk],{error:/主会话/});
+  run(dir,[entry,...bulk],{thread:'child',error:/主会话/});
+  const current = (...args) => openThread(dir,'bound',...args);
+  const saved = current(...capture,'--title','Original','--summary','Keep');
+  const before = read(file);
+  const listed = current('list','--sessions');
+  assert.equal(listed.scope,'unarchived');
+  assert.deepEqual(listed.rows.map(x=>[x.title,x.hasProgress]),[['Original',true],['Old chat',false],['Eligible',false]]);
+  assert.equal(listed.rows[0].session,1);
+  assert.deepEqual(current('list','--sessions','--archive').rows.map(x=>[x.title,x.hasProgress]),[['Archive',false]]);
+  assert.ok(!fs.existsSync(path.join(dir,'.scratch/session-progress-batches')));
+  const old = openThread(dir,'old',...bulk);
+  assert.equal(old.scope,'unarchived');
+  assert.equal(old.unarchived,2);
+  assert.equal(old.active,undefined);
+  assert.ok(old.rows.some(row=>row.hasProgress && !row.key && row.action==='kept'));
+  assert.equal(old.counts.create,1);
+  const preview = current(...bulk,'--archive');
+  assert.equal(preview.scope,'archived');
+  assert.deepEqual(preview.rows.map(x=>[x.title,x.hasProgress]),[['Archive',false]]);
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
+  assert.equal(current(...bulk,'--confirm','all').scope,'archived');
+  assert.equal(current(...bulk,'--status').scope,'archived');
+  run(dir,[entry,...bulk,'--unarchived','--read',preview.rows[0].key],{thread:'bound',error:/范围/});
+  const [page]=current(...bulk,'--read',preview.rows[0].key);
+  const [result]=json(run(dir,[entry,...bulk,'--apply','--stdin'],{thread:'bound',
+    input:JSON.stringify([{ticket:page.ticket,summary:'archive progress'}])}));
+  assert.equal(result.task,2);
+  assert.equal(current('list','--sessions','--archive').rows[0].hasProgress,true);
+  assert.equal(current(...capture).rev,saved.rev);
+  assert.equal(current(...capture).session,1);
+  assert.equal(read(file),before);
+  const reviewed=current(...capture,'--history');
+  const again=current(...capture,'--unchanged','--rev',saved.rev,'--through',reviewed.through);
+  assert.equal(again.session,1);
+  assert.equal(current(...bulk).scope,'unarchived');
+  assert.ok(!current(...bulk).rows.some(x=>x.session===1));
 });
 
-test('the initiating chat stays outside capture and later turns can only finish its own preview', t => {
+test('Antigravity can choose archive only after earlier turns without touching the caller',agTest,t=>{
+  const {cmd,runAs,add,append,project}=agFixture(t);
+  add(2);add(3,{archived:1});add(4,{archived:1});add(5,{archived:null});
+  const saved=cmd(1,...capture,'--title','Running task','--summary','Keep me');
+  const archive=cmd(3,...capture,'--title','Done','--summary','Earlier');
+  append(1,2,'later request');
+  const list=cmd(1,'list','--sessions','--archive');
+  assert.deepEqual(list.rows.map(x=>[x.title,x.hasProgress]),[['Chat 3',true],['Chat 4',false]]);
+  assert.equal(list.rows[0].session,archive.session);
+  assert.ok(!fs.existsSync(path.join(project,'.scratch/session-progress-batches')));
+  const plan=cmd(1,...bulk,'--archive');
+  assert.deepEqual(plan.rows.map(x=>[x.title,x.hasProgress]),[['Chat 3',true],['Chat 4',false]]);
+  assert.equal(plan.rows[0].key,undefined);
+  assert.equal(plan.counts.unknown,1);
+  assert.equal(plan.counts.create,1);
+  assert.equal(cmd(1,...bulk,'--confirm','all').total,1);
+  assert.equal(cmd(1,...bulk,'--status').scope,'archived');
+  assert.equal(cmd(1,...capture).rev,saved.rev);
+  runAs(1,[...bulk,'--include-archived'],{error:/include-archived/});
+  runAs(1,[...bulk,'--archive','--unarchived'],{error:/范围/});
+});
+
+test('the initiating chat stays outside capture and can only confirm its own preview', t => {
   const dir = fixture(t);
   install(dir);
   const rows = [
@@ -3478,7 +3550,7 @@ test('the initiating chat stays outside capture and later turns can only finish 
   rows[0].existing = true;
   rows.push({id:'later', name:'Not approved', messages:['later']});
   fs.writeFileSync(file, JSON.stringify(rows));
-  run(dir, [entry, ...bulk], {thread:'controller', error:/新会话/});
+  assert.equal(json(progress(dir,...bulk,'--status')).phase,'preview');
   const next = openThread(dir, 'next-controller', ...bulk);
   assert.ok(!next.rows.some(row => row.title==='Batch request'));
   const later = next.rows.find(row=>row.title==='Not approved');
@@ -3489,6 +3561,41 @@ test('the initiating chat stays outside capture and later turns can only finish 
   assert.equal(openThread(dir, 'controller', ...capture).session, null);
   assert.equal(JSON.parse(read(file))[0].name,'Batch request');
   assert.equal(json(progress(dir,'list')).length, 1);
+});
+
+test('scope paging includes existing records without making them selectable or reading private history', t => {
+  const dir=fixture(t);
+  install(dir);
+  const chats=Array.from({length:23},(_,i)=>({id:'c'+i,createdAt:i,name:'Topic '+i,messages:['not read']}));
+  chats[1].archived=true;
+  chats[2].status='active';
+  const file=batchFixture(dir,chats);
+  const known=openThread(dir,'c0',...capture,'--title','Task','--summary','Keep');
+  const list=(...args)=>openThread(dir,'viewer','list','--sessions',...args);
+  const first=list();
+  assert.equal(first.rows[0].hasProgress,true);
+  assert.equal(first.nextOffset,20);
+  assert.equal(list('--offset','20').rows.length,2);
+  assert.equal(list('Topic 14').total,1);
+  assert.equal(list('--archive').rows[0].title,'Topic 1');
+  assert.ok(!fs.existsSync(path.join(dir,'.scratch/session-progress-batches')));
+  const preview=json(progress(dir,...bulk,'--unarchived'));
+  assert.equal(preview.rows.length,20);
+  assert.equal(preview.rows[0].action,'kept');
+  assert.equal(preview.rows[1].action,'busy');
+  assert.equal(preview.counts.create,20);
+  run(dir,[entry,...bulk,'--confirm','all'],{thread:'controller',error:/翻完/});
+  run(dir,[entry,...bulk,'--archive','--offset','20'],{thread:'controller',error:/范围/});
+  assert.equal(json(progress(dir,...bulk,'--offset','20')).rows.length,2);
+  assert.equal(json(progress(dir,...bulk,'--confirm','all')).total,20);
+  run(dir,[entry,...bulk,'--archive'],{thread:'controller',error:/未完成/});
+  chats[3].archived=true;
+  fs.writeFileSync(file,JSON.stringify(chats));
+  assert.equal(batchRead(dir,[preview.rows[2]])[0].status,'skipped');
+  assert.ok(!fs.existsSync(path.join(dir,'reads.txt')));
+  assert.equal(openThread(dir,'c0',...capture).rev,known.rev);
+  fs.renameSync(known.file,known.file+'.fixture');
+  assert.equal(list().rows[0].hasProgress,null);
 });
 
 test('capture all sessions previews only local primary chats and preserves distinct same-name IDs', t => {
@@ -3539,7 +3646,7 @@ test('capture all sessions skips bound roots and continuations even with a place
   const before = read(file);
   const plan = json(progress(dir, ...bulk));
   assert.deepEqual(plan.counts, { kept:2 });
-  assert.deepEqual(plan.rows, []);
+  assert.deepEqual(plan.rows.map(row=>[row.hasProgress,row.action,row.key]),[[true,'kept',undefined],[true,'kept',undefined]]);
   assert.equal(read(file), before);
   assert.equal(json(progress(dir, 'read', 1)).rev, original.rev);
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
@@ -3557,9 +3664,10 @@ test('capture all sessions uses progress binding even if a different chat displa
   const saved = openThread(dir, 'bound', ...capture, '--title', 'Original', '--summary', 'Confirmed');
   const preview = json(progress(dir, ...bulk));
   assert.deepEqual(preview.counts, { kept:1, create:1 });
-  assert.equal(preview.rows.length, 1);
+  assert.equal(preview.rows.length, 2);
+  assert.equal(preview.rows.find(row=>row.hasProgress).session,1);
   progress(dir, ...bulk, '--confirm', 'all');
-  const [item] = batchRead(dir, preview.rows);
+  const [item] = batchRead(dir, preview.rows.filter(row=>row.key));
   const [result] = batchApply(dir, [{ticket:item.ticket, summary:'New summary'}]);
   assert.equal(result.task, 2);
   assert.deepEqual(JSON.parse(read(file)).map(row => row.name), ['Custom name', '[2] Custom name']);
@@ -3660,7 +3768,9 @@ test('capture all sessions ignores an existing progress record when only its rev
   run(dir,[entry,'resume','1'],{thread:'original',error:/绑定索引/});
   assert.equal(openThread(dir,'intact','resume','1').session,'1-1');
   const result = json(progress(dir, ...bulk));
-  assert.deepEqual(result.rows, []);
+  assert.equal(result.rows.length,1);
+  assert.equal(result.rows[0].hasProgress,null);
+  assert.equal(result.rows[0].key,undefined);
   assert.equal(result.counts.kept, 1);
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
   assert.equal(json(progress(dir, 'read', 1)).rev, saved.rev);
@@ -3686,7 +3796,8 @@ test('capture all sessions leaves a saved archive alone even if its title could 
   const dir = fixture(t);
   install(dir);
   const file = batchFixture(dir, [{id:'closed', name:'Archive', archived:true, messages:['done']}]);
-  const plan = json(progress(dir, ...bulk));
+  assert.deepEqual(json(progress(dir,...bulk)).rows,[]);
+  const plan = json(progress(dir, ...bulk, '--archive'));
   assert.equal(plan.archived, 1);
   progress(dir, ...bulk, '--confirm', 'all');
   const [item] = batchRead(dir, plan.rows);
@@ -3695,7 +3806,10 @@ test('capture all sessions leaves a saved archive alone even if its title could 
   const prior = json(progress(dir, 'read', 1));
   assert.ok(prior.archived);
   assert.ok(JSON.parse(read(file))[0].archived);
-  assert.deepEqual(openThread(dir, 'new-controller', ...bulk).rows, []);
+  const kept=openThread(dir, 'new-controller', ...bulk,'--archive').rows;
+  assert.equal(kept.length,1);
+  assert.equal(kept[0].hasProgress,true);
+  assert.equal(kept[0].key,undefined);
   assert.equal(batchApply(dir, [{ ticket:item.ticket }], '--sync-archived')[0].status, 'skipped');
   const row = JSON.parse(read(file))[0];
   assert.ok(row.archived);
@@ -3709,9 +3823,9 @@ test('capture all sessions stops the batch if restoring the archive cannot be co
   install(dir);
   batchFixture(dir, [
     { id:'a', name:'Closed', archived:true, messages:['done'], restoreFailure:true },
-    { id:'b', name:'Next', messages:['pending'] },
+    { id:'b', name:'Next', archived:true, messages:['pending'] },
   ]);
-  const plan = json(progress(dir, ...bulk));
+  const plan = json(progress(dir, ...bulk, '--archive'));
   progress(dir, ...bulk, '--confirm', 'all');
   const items = batchRead(dir, plan.rows);
   const result = batchApply(dir, items.map(({ticket}) => ({ticket, summary:'safe'})), '--sync-archived');
@@ -3736,9 +3850,9 @@ test('capture all sessions skips stale or empty history and still saves the next
   const file = batchFixture(dir, rows);
   const plan = json(progress(dir, ...bulk));
   assert.deepEqual(plan.counts, {create:4,busy:1});
-  assert.equal(plan.rows.length, 4);
+  assert.equal(plan.rows.length, 5);
   progress(dir, ...bulk, '--confirm', 'all');
-  const items = batchRead(dir, plan.rows);
+  const items = batchRead(dir, plan.rows.filter(row=>row.key));
   assert.ok(items[1].next);
   assert.equal(items[1].ticket, undefined);
   assert.ok(items[1].excerpt.length <= 8000);
@@ -3804,7 +3918,8 @@ test('capture all sessions only offers idle unbound chats and needs a new scan a
   const file = batchFixture(dir, rows);
   const scan = () => openThread(dir, 'current', ...bulk);
   const plan = scan();
-  assert.deepEqual(plan.rows.map(r => r.title), ['Ready', 'Stopped']);
+  assert.deepEqual(plan.rows.filter(r=>r.key).map(r=>r.title), ['Ready', 'Stopped']);
+  assert.ok(plan.rows.filter(r=>!r.key).every(r=>r.action==='busy' && r.hasProgress===false));
   assert.equal(plan.counts.busy, 4);
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
   rows[1].status = 'idle';

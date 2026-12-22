@@ -23,10 +23,11 @@ export function parseBatch(args) {
       confirm: { type: 'string', multiple: true }, status: { type: 'boolean' },
       read: { type: 'string', multiple: true }, apply: { type: 'boolean' }, stdin: { type: 'boolean' },
       'small-page': { type: 'boolean' },
-      'sync-archived': { type: 'boolean' }, 'include-archived': { type: 'boolean' },
+      'sync-archived': { type: 'boolean' }, archive: { type: 'boolean' }, unarchived: { type: 'boolean' },
       'sync-titles': { type: 'boolean' }, 'retry-title': { type: 'string', multiple: true },
       detail: { type: 'string' }, part: { type: 'string' },
     } });
+    check(!values.archive || !values.unarchived, '归档和未归档只能选择一个范围。');
     check([values.confirm, values.status, values.read, values.apply, values['retry-title']].filter(Boolean).length <= 1,
       '请单独使用 --confirm、--status、--read、--apply 或 --retry-title。');
     check(Boolean(values.apply) === Boolean(values.stdin),
@@ -67,7 +68,7 @@ export function inScope(ctx, thread) {
   return ctx.contains(ctx.workspace, dir) && workspaceKey(ctx.workspaceFor(dir)) === ctx.workspace;
 }
 
-// Administration chats never get a progress entry, even when scanned from a later batch.
+// A batch belongs to one caller in one workspace. It never owns the caller’s checkpoint.
 function batchIndex(ctx, id) {
   return workspaceIndex(ctx.workspace, dir => {
     const key = ctx.hash(dir + '\0' + id);
@@ -90,30 +91,33 @@ function prepareFolder(file) {
 
 // Freeze the ordering once. Only keys from pages actually shown can be selected.
 function snapshot(ctx, opening, { entries, ...stats }) {
-  const rows = entries.map(({ key, thread }) => ({
-    id: thread.id, key, title: redact(titleBody(thread.name)) || null, archived: thread.archived,
-  }));
+  const rows = entries.map(({ thread, ...row }) => ({ id:thread.id, ...row }));
   if (ctx.antigravity) {
-    stats.active = stats.sessions - stats.archived - (stats.counts.unknown || 0);
     stats.localOnly = !ctx.syncTitles;
   }
-  return { opening, syncTitles: ctx.syncTitles, includeArchived: ctx.includeArchived, stats, rows, keys: [] };
+  return { opening, scope:ctx.scope, syncTitles:ctx.syncTitles, stats, rows, shown:0, keys:[] };
 }
 
 function page(plan, offset) {
-  check(offset <= plan.keys.length, '请按 nextOffset 顺序翻完预览。');
-  const rows = plan.rows.slice(offset, offset + pageSize).map(({ key, title, archived }) =>
-    ({ key, action: 'create', title, archived }));
+  const shown = plan.shown ?? plan.keys.length;
+  check(offset <= shown, '请按 nextOffset 顺序翻完预览。');
+  const rows = plan.rows.slice(offset, offset + pageSize).map(({ id, ...row }) =>
+    ({ action:'create', hasProgress:false, ...row }));
   const end = offset + rows.length;
-  if (end > plan.keys.length) {
-    plan.keys = plan.rows.slice(0, end).map(row => row.key);
+  if (end > shown) {
+    for (const row of plan.rows.slice(shown, end)) {
+      if (row.key) {
+        plan.keys.push(row.key);
+      }
+    }
+    plan.shown = end;
   }
-  return { ...plan.stats, rows, nextOffset: end < plan.rows.length ? end : null };
+  return { ...plan.stats, scope:plan.scope, rows, nextOffset: end < plan.rows.length ? end : null };
 }
 
 function confirmSelection(plan, keys, syncTitles) {
   if (plan.rows) {
-    check(plan.rows.length === plan.keys.length, '请先翻完全部预览。');
+    check(plan.rows.length === (plan.shown ?? plan.keys.length), '请先翻完全部预览。');
   } else {
     // Old previews recorded only the keys shown so far, not the full inventory.
     check(!keys.includes('all'), '旧版预览请逐项 --confirm KEY，或在新会话中重新预览。');
@@ -134,7 +138,7 @@ function confirmSelection(plan, keys, syncTitles) {
 function batchStatus(plan, offset = 0) {
   const selected = plan.selected ?? plan.keys;
   const status = {
-    phase: plan.selected ? 'confirmed' : 'preview', includeArchived: Boolean(plan.includeArchived),
+    phase: plan.selected ? 'confirmed' : 'preview', scope:plan.scope,
     syncTitles: Boolean(plan.syncTitles), total: selected.length, saved: 0, skipped: 0, failed: 0,
     remaining: 0, titlePending: 0, archivePending: 0, next: [], rows: [],
   };
@@ -159,7 +163,7 @@ function batchStatus(plan, offset = 0) {
       }
     }
     if (i >= offset && i < offset + pageSize) {
-      status.rows.push({ key, title:labels.get(key), ...result });
+      status.rows.push({ key, title:labels.get(key), hasProgress:Boolean(result.task), ...result });
     }
   }
   if (status.archivePending) {
@@ -171,14 +175,15 @@ function batchStatus(plan, offset = 0) {
 
 // A lost reverse pointer must not create a duplicate of a session with a recorded thread ID.
 export function indexedThreads(ctx) {
-  const ids = new Set();
+  const ids = new Map();
   if (fs.existsSync(ctx.sessions)) {
     for (const name of fs.readdirSync(ctx.sessions)) {
       if (/^\d+(?:-\d+)?\.json$/.test(name)) {
         const file = ctx.checkPath(path.join(ctx.sessions, name));
         const info = JSON.parse(fs.readFileSync(file, 'utf8'));
         if (workspaceKey(info.workspace) === ctx.workspace && info.threadId) {
-          ids.add(info.threadId);
+          const valid = name === info.id + '.json' && !ids.has(info.threadId);
+          ids.set(info.threadId, valid ? String(info.id) : null);
         }
       }
     }
@@ -210,7 +215,30 @@ function previewKey(ctx, thread, legacy = false) {
   return ctx.hash(JSON.stringify(identity));
 }
 
-async function inventory(ctx, client, recorded, requested) {
+// A title or a number in it is never proof of a binding. Inspect metadata only.
+function progressState(ctx, recorded, id) {
+  const binding = ctx.boundSession(id);
+  if (!recorded.has(id) && binding === null) {
+    return { hasProgress:false };
+  }
+  if (binding && recorded.get(id) === binding) {
+    try {
+      const task = ctx.locateTask(binding);
+      if (task.info.threadId === id && fs.statSync(task.fileName, {throwIfNoEntry:false})?.isFile()) {
+        return { hasProgress:true, task:task.info.task, session:task.info.id };
+      }
+    } catch {
+      // Incomplete or inconsistent local records must block duplicate enrollment.
+    }
+  }
+  return { hasProgress:null };
+}
+
+function inArchiveScope(scope, archived) {
+  return typeof archived === 'boolean' && (scope === 'legacy' || archived === (scope === 'archived'));
+}
+
+async function inventory(ctx, client, recorded, {requested, listing = false} = {}) {
   const entries = [];
   const seen = new Set();
   const counts = {};
@@ -218,44 +246,82 @@ async function inventory(ctx, client, recorded, requested) {
   let archived = 0;
   let unavailable = 0;
   for await (const thread of client.threads()) {
-    if (!thread.id || thread.id === ctx.hostKey || seen.has(thread.id)) {
+    if (!thread.id || (!listing && thread.id === ctx.hostKey) || seen.has(thread.id)) {
       continue;
     }
     seen.add(thread.id);
     try {
-      if (!inScope(ctx, thread) || fs.existsSync(batchFile(ctx, thread.id))) {
+      if (!inScope(ctx, thread)) {
+        continue;
+      }
+      if (!listing && !recorded.has(thread.id) && fs.existsSync(batchFile(ctx, thread.id))) {
         continue;
       }
       sessions++;
       if (thread.archived) {
         archived++;
       }
-      if (ctx.antigravity && (thread.archived === null || (thread.archived && !ctx.includeArchived))) {
-        const reason = thread.archived === null ? 'unknown' : 'excludedArchived';
-        counts[reason] = (counts[reason] || 0) + 1;
+      if (!inArchiveScope(ctx.scope, thread.archived)) {
+        if (typeof thread.archived !== 'boolean') {
+          counts.unknown = (counts.unknown || 0) + 1;
+        }
         continue;
       }
-      if (recorded.has(thread.id) || ctx.boundSession(thread.id) !== null) {
-        counts.kept = (counts.kept || 0) + 1;
+      if (requested) {
+        const key = previewKey(ctx, thread, !ctx.plan.rows);
+        if (requested.has(key) && !recorded.has(thread.id) && !ctx.boundSession(thread.id) &&
+            await isIdle(ctx, client, thread)) {
+          entries.push({ thread, key });
+        }
         continue;
       }
-      const key = previewKey(ctx, thread, requested && !ctx.plan?.rows);
-      if (requested && !requested.has(key)) {
+      const progress = progressState(ctx, recorded, thread.id);
+      const title = redact(thread.name || '').trim() || null;
+      const row = { thread, title, archived:thread.archived, ...progress };
+      if (listing) {
+        entries.push(row);
         continue;
       }
-      if (!await isIdle(ctx, client, thread)) {
-        counts.busy = (counts.busy || 0) + 1;
-        continue;
+      if (progress.hasProgress !== false) {
+        row.action = 'kept';
+      } else if (!await isIdle(ctx, client, thread)) {
+        row.action = 'busy';
+      } else {
+        row.action = 'create';
+        row.key = previewKey(ctx, thread);
       }
-      counts.create = (counts.create || 0) + 1;
-      entries.push({ thread, key });
+      counts[row.action] = (counts[row.action] || 0) + 1;
+      entries.push(row);
     } catch {
       unavailable++;
     }
   }
   entries.sort((a, b) => (a.thread.createdAt || 0) - (b.thread.createdAt || 0) ||
     a.thread.id.localeCompare(b.thread.id));
-  return { entries, sessions, archived, counts, unavailable };
+  const unarchived = sessions - archived - (counts.unknown || 0);
+  return { entries, sessions, unarchived, archived, counts, unavailable };
+}
+
+export async function listSessions(ctx, args) {
+  check(ctx.hostKey, '缺少当前客户端身份，只能用 list 或 list --archive 查看本地进度。');
+  const {values, positionals} = parseArgs({args,allowPositionals:true,options:{
+    archive:{type:'boolean'},offset:{type:'string'},
+  }});
+  const offset = Number(values.offset ?? 0);
+  check(Number.isSafeInteger(offset) && offset >= 0 && positionals.length <= 1,
+    '用法 list --sessions [--archive] [--offset N] [关键词]');
+  ctx.scope = values.archive ? 'archived' : 'unarchived';
+  const keyword = positionals[0]?.toLowerCase();
+  const client = ctx.antigravity ?? await (await import('./codex.mjs')).connectCodex();
+  try {
+    const { entries, counts, unavailable } = await inventory(ctx, client, indexedThreads(ctx), {listing:true});
+    const matches = keyword ? entries.filter(row=>row.title?.toLowerCase().includes(keyword)) : entries;
+    const rows = matches.slice(offset, offset + pageSize).map(({thread,...row}) => row);
+    console.log(JSON.stringify({ scope:ctx.scope, total:matches.length, rows, unknown:counts.unknown || 0,
+      unavailable, nextOffset:offset+rows.length < matches.length ? offset+rows.length : null }));
+  } finally {
+    client.close();
+  }
 }
 
 // Direct reads keep a batch of five independent of the size of the client index.
@@ -263,7 +329,7 @@ async function inventory(ctx, client, recorded, requested) {
 async function candidates(ctx, client, recorded, plan, requested) {
   const unresolved = new Set();
   if (!plan.rows) {
-    const scan = await inventory(ctx, client, recorded, requested);
+    const scan = await inventory(ctx, client, recorded, {requested});
     return new Map(scan.entries.map(entry => [entry.key, entry]));
   }
   const byKey = new Map();
@@ -281,7 +347,7 @@ async function candidates(ctx, client, recorded, plan, requested) {
       }
       if (thread.archived === undefined) {
         unresolved.add(row.key);
-      } else if (previewKey(ctx, thread) === row.key && !ctx.boundSession(thread.id) &&
+      } else if (inArchiveScope(ctx.scope, thread.archived) && previewKey(ctx, thread) === row.key && !ctx.boundSession(thread.id) &&
           inScope(ctx, thread) && await isIdle(ctx, client, thread)) {
         byKey.set(row.key, { thread, key: row.key });
       }
@@ -290,20 +356,29 @@ async function candidates(ctx, client, recorded, plan, requested) {
     }
   }
   if (unresolved.size) {
-    for (const entry of (await inventory(ctx, client, recorded, unresolved)).entries) {
+    for (const entry of (await inventory(ctx, client, recorded, {requested:unresolved})).entries) {
       byKey.set(entry.key, entry);
     }
   }
   return byKey;
 }
 
-async function verify(ctx, client, member) {
+async function verify(ctx, client, member, archived = member.archived) {
   check(!fs.existsSync(batchFile(ctx, member.id)), '整理请求所在会话已排除。');
   const latest = await client.read(member.id);
-  if (ctx.antigravity) {
-    check(latest.archived === member.archived && latest.updatedAt === member.updatedAt,
-      '会话内容或归档状态已变化，请重新预览。');
+  if (!ctx.antigravity && latest.archived === undefined) {
+    latest.archived = rolloutArchived(latest);
+    if (latest.archived === undefined) {
+      for await (const row of client.threads()) {
+        if (row.id === member.id) {
+          latest.archived = row.archived;
+          break;
+        }
+      }
+    }
   }
+  check(latest.archived === archived && (!ctx.antigravity || latest.updatedAt === member.updatedAt),
+    '会话内容或归档状态已变化，请重新预览。');
   check(latest.id === member.id && latest.cwd === member.cwd && inScope(ctx, latest) &&
     (latest.name ?? '') === (member.name ?? ''), '会话已变化，请重新预览。');
   check(await isIdle(ctx, client, latest), '会话尚未空闲，已跳过。');
@@ -346,7 +421,7 @@ async function syncTitle(ctx, client, member, title, allowRestore) {
       throw new Error('无法确认临时取消归档的结果，暂停本批。', { cause: 'archive-pending' });
     }
     try {
-      await verify(ctx, client, member);
+      await verify(ctx, client, member, false);
       await client.rename(member.id, title);
     } finally {
       try {
@@ -500,27 +575,46 @@ async function processBatch(ctx, client, options, recorded) {
   return results;
 }
 
-async function runBatch(ctx, client, file, turnId, options, previewing, recorded) {
+async function runBatch(ctx, client, file, options, previewing, recorded) {
   const offset = Number(options.offset ?? 0);
   const plan = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  if (options.status && !ctx.includeArchived) {
-    ctx.includeArchived = plan.includeArchived;
-  }
-  const opening = ctx.hash(ctx.hostKey + '\0' + turnId + (ctx.includeArchived ? ':archive' : ''));
-  if (previewing) {
-    check(!plan?.selected, '已确认的批次请用 --status 继续。');
-    let preview = plan;
-    if (offset) {
-      check(plan?.rows && plan.opening === opening && plan.syncTitles === ctx.syncTitles,
-        '预览范围已变化，请从第一页开始。');
-    } else {
-      preview = snapshot(ctx, opening, await inventory(ctx, client, recorded));
+  const identity = scope => ctx.hash(JSON.stringify([ctx.batch.workspace, ctx.hostKey, scope]));
+  if (previewing && options.offset === undefined) {
+    if (plan?.selected) {
+      const status = batchStatus(plan);
+      check(!status.remaining && !status.archivePending && !(plan.syncTitles && status.titlePending),
+        '已有未完成的批次，请用 --status 核对后继续。');
     }
-    const data = page(preview, offset);
+    ctx.scope = options.archive ? 'archived' : 'unarchived';
+    const preview = snapshot(ctx, identity(ctx.scope), await inventory(ctx, client, recorded));
+    const data = page(preview, 0);
     ctx.write(file, JSON.stringify(preview));
     return data;
   }
-  check(plan.opening === opening, '当前会话与原预览不一致，请在新会话中重新发起。');
+  check(plan, '当前会话没有预览，请先选择范围。');
+  if (!plan.scope) {
+    // Older batches bound the first turn into their identity. Verify it only when resuming those files.
+    const {turnId} = await client.opening(ctx.hostKey);
+    const original = ctx.hash(ctx.hostKey + '\0' + turnId + (plan.includeArchived ? ':archive' : ''));
+    check(turnId && plan.opening === original, '当前会话与原预览不一致。');
+    plan.scope = ctx.antigravity && !plan.includeArchived ? 'unarchived' : 'legacy';
+    plan.opening = identity(plan.scope);
+    delete plan.includeArchived;
+    if (plan.stats) {
+      plan.stats.unarchived = plan.stats.sessions - plan.stats.archived - (plan.stats.counts.unknown || 0);
+      delete plan.stats.active;
+    }
+  }
+  check(plan.opening === identity(plan.scope), '当前会话与原预览不一致。');
+  check((!options.archive || plan.scope === 'archived') && (!options.unarchived || plan.scope === 'unarchived'),
+    '请沿用已选择的归档范围。');
+  ctx.scope = plan.scope;
+  if (previewing) {
+    check(plan.rows && !plan.selected && plan.syncTitles === ctx.syncTitles, '请先核对原预览及改名范围。');
+    const data = page(plan, offset);
+    ctx.write(file, JSON.stringify(plan));
+    return data;
+  }
   check(!ctx.syncTitles || plan.syncTitles === true, '原预览或确认只包含本地补录，不能追加改名。');
   if (options.confirm) {
     confirmSelection(plan, options.confirm, ctx.syncTitles);
@@ -538,29 +632,26 @@ async function runBatch(ctx, client, file, turnId, options, previewing, recorded
 }
 
 export async function captureAll(ctx, options) {
-  const onlyNew = '请在新会话的第一条消息中发起“整理所有会话”。已有会话请用“整理当前会话”。';
-  check(ctx.hostKey && ctx.boundSession(ctx.hostKey) === null, onlyNew);
+  const invalidCaller = '请在当前工作副本中用可核实身份的主会话发起整理。';
+  check(ctx.hostKey, invalidCaller);
   ctx.batch = batchIndex(ctx, ctx.hostKey);
   const {file} = ctx.batch;
   const previewing = !options.apply && !options.read && !options['retry-title'] && !options.status && !options.confirm;
   check(previewing || fs.existsSync(file), '当前会话没有已确认范围的预览。');
-  ctx.includeArchived = Boolean(options['include-archived']);
   ctx.syncTitles = Boolean(options['sync-titles'] || options['retry-title']);
-  check(ctx.antigravity || (!ctx.includeArchived && !ctx.syncTitles), '--include-archived、--sync-titles 和 --retry-title 仅用于 Antigravity。');
+  check(ctx.antigravity || !ctx.syncTitles, '--sync-titles 和 --retry-title 仅用于 Antigravity。');
   check(!ctx.antigravity || (!options['sync-archived'] && !options.detail),
     'Antigravity 不支持临时取消归档或读取工具详情。');
   const client = ctx.antigravity ?? await (await import('./codex.mjs')).connectCodex(20000, Boolean(options.apply || options.read));
   try {
     const caller = await client.read(ctx.hostKey);
-    check(caller.id === ctx.hostKey && inScope(ctx, caller) && (!ctx.antigravity || caller.archived !== true), onlyNew);
-    const { turnId, fresh } = await client.opening(ctx.hostKey);
-    check(turnId && (!previewing || fresh), onlyNew);
+    check(caller.id === ctx.hostKey && inScope(ctx, caller) && caller.archived !== true, invalidCaller);
     const recorded = indexedThreads(ctx);
-    check(!recorded.has(ctx.hostKey), onlyNew);
+    check(progressState(ctx, recorded, ctx.hostKey).hasProgress !== null, '发起会话的绑定索引不完整，请先核对。');
     if (previewing) {
       prepareFolder(file);
     }
-    const run = () => runBatch(ctx, client, file, turnId, options, previewing, recorded);
+    const run = () => runBatch(ctx, client, file, options, previewing, recorded);
     const result = options.status ? await run() : await withFileLock(ctx.checkPath(file + '.lock'), run);
     console.log(JSON.stringify(result));
   } finally {
