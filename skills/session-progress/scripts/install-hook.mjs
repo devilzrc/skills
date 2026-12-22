@@ -10,7 +10,8 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const events = {
   SessionStart: { matcher: '^(startup|resume|clear|fork|compact)$', action: 'compact-hook', status: 'Check session and restore progress' },
   SessionEnd: { action: 'lifecycle-hook', status: 'Reconcile saved chat status' },
-  PreCompact: { matcher: '^(manual|auto)$', action: 'save-hook', status: 'Check save before compaction' },
+  // Keep the old identity only to remove previously managed JSON groups.
+  PreCompact: { retired: true, action: 'save-hook', status: 'Check save before compaction' },
   Stop: { action: 'save-hook', status: 'Check save before finishing' },
 };
 
@@ -65,17 +66,18 @@ function planHooks(file, script, owner, remove) {
   let changed = false;
   for (const event of Object.keys(events)) {
     const saved = previous[event];
-    if (remove && !saved) {
+    const removing = remove || events[event].retired;
+    if (removing && !saved) {
       continue;
     }
     const groups = config.hooks?.[event] ?? [];
     const group = definition(script, event);
     const index = saved ? groups.findIndex(item => signature(item) === saved.signature) : -1;
-    if (saved && index === -1 && (!remove || groups.some(g => isManualHook(g, event) ||
+    if (saved && index === -1 && (!removing || groups.some(g => isManualHook(g, event) ||
         g?.hooks?.some?.(h => h?.statusMessage === group.hooks[0].statusMessage)))) {
       throw new Error(event + ' 已被手动修改，未覆盖 ' + file);
     }
-    if (remove) {
+    if (removing) {
       if (index !== -1) {
         groups.splice(index, 1);
         if (!groups.length && !saved.hadEvent) {
@@ -153,12 +155,28 @@ export function planCodexHooks(json, toml, script, owner, remove) {
     const plan = planHooks(json, script, null, false);
     return { owner:plan.owner, edits:[planToml(layer).edit, plan.edit].filter(Boolean) };
   }
-  const definitions = Object.keys(events).map(event => [event, definition(script, event)]);
+  const definitions = Object.keys(events).filter(event => !events[event].retired)
+    .map(event => [event, definition(script, event)]);
   const plan = planToml(layer, definitions);
   return { owner:plan.owner, edits:[cleanup, plan.edit].filter(Boolean) };
 }
 
-// Only pass a validated client tag and UUID. Never interpolate paths or prompt text.
+// The installed entry point receives both events through stdin. No event data goes into a command.
+function antigravityCommand(dest) {
+  const scripts = path.join(dest, 'scripts');
+  if (useLauncher) {
+    return launcherCommand(scripts, true) + ' progress';
+  }
+  const file = path.join(scripts, 'progress.mjs');
+  if (process.platform !== 'win32') {
+    return 'node ' + shellPath(file);
+  }
+  if (/[%"\r\n]|!.*!/.test(file)) {
+    throw new Error('Antigravity Hook 的启动路径含 Shell 特殊字符，请更换安装位置或用 --no-compact-hook 跳过注册。');
+  }
+  return 'node "' + file + '"';
+}
+
 export function planAntigravity(file, owner, remove, dest) {
   if (remove && !owner) {
     return {};
@@ -180,21 +198,11 @@ export function planAntigravity(file, owner, remove, dest) {
   if (remove) {
     delete config[key];
   } else {
-    const prompt = 'Session Progress: new Antigravity main chat. Read the session-progress skill. ' +
-      'Respect resume and explicit commands, read-only and no-record first. Never enroll an older chat. ';
-    const code = "const e=JSON.parse(require('node:fs').readFileSync(0,'utf8'));" +
-      "const id=e.conversationId;" +
-      "if(e.hookEventName==='SessionStart'&&e.cwd&&typeof id==='string'&&id&&id===e.rootConversationId){" +
-      "const p=String(e.transcriptPath||'').replaceAll(String.fromCharCode(92),'/');" +
-      "const kind=['antigravity','antigravity-cli','antigravity-ide'].findIndex(n=>" +
-      "p.endsWith('/'+n+'/brain/'+id+'/.system_generated/logs/transcript.jsonl'));" +
-      "const tag=kind>=0&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)?" +
-      "'For this chat put --ag '+['app','cli','ide'][kind]+':'+id+' before the progress.mjs subcommand. '+" +
-      "'Use start --auto only for a first substantive request.':'Use the fallback without a client ID.';" +
-      "console.log(JSON.stringify({injectSteps:[{systemMessage:{systemMessage:'" + prompt + "'+tag}}]}))}";
-    const engine = useLauncher ? launcherCommand(path.join(dest, 'scripts'), true) : 'node';
-    const command = engine + ' -e "' + code + '"';
-    config[key] = { SessionStart:[{type:'command',command}] };
+    const command = antigravityCommand(dest);
+    config[key] = {
+      SessionStart:[{type:'command', command:command + ' ag-start'}],
+      Stop:[{type:'command', command:command + ' ag-stop'}],
+    };
     next = {hadFile:owner?.hadFile ?? exists,signature:signature(config[key])};
     if (next.signature === owner?.signature) {
       return {owner:next};

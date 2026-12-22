@@ -2,20 +2,20 @@
 
 [English](README.en.md)
 
-本仓库收录面向本地 Codex 的 Skill，支持全局安装或只安装到一个项目。Antigravity 暂时支持部分功能，详见[客户端对照表](docs/session-progress.md#当前支持的功能)。
+面向 Codex 和 Antigravity 的本地 Skill。先看[功能对照](docs/session-progress.md#当前支持的功能)，或直接选择[安装](docs/session-progress.md#安装) · [更新](docs/session-progress.md#从旧版本升级) · [卸载](docs/session-progress.md#卸载)。
 
 ## 用 AI 安装全部 Skill
 
-将下面的提示词发给能访问 GitHub 并执行本地命令的 Codex 或 Antigravity。
+把下面这句话发给能访问 GitHub 和运行本地命令的助手。只装一项时，复制[目录](#skill-目录)最后一列。
 
 ```text
 请使用仓库自带的安装器，安装 https://github.com/devilzrc/skills 中的全部 Skill
 ```
 
-只安装某个 Skill 时，复制[下表](#skill-目录)最后一列的提示词。两种方式都由安装器提示你选择全局安装或仅安装到当前项目。
+安装范围由你在[安装器菜单](docs/session-progress.md#选择安装范围)中选择。已有安装请使用新版安装器更新。
 
 ## Skill 目录
 
-| Skill | 概述 | 文档 | 源码 | AI 安装提示词 |
+| Skill | 用途 | 使用指南 | 源码 | AI 安装提示词 |
 | --- | --- | --- | --- | --- |
-| `session-progress` | 把关键决定、约束和下一步保存在本地，降低上下文压缩或换会话时遗漏信息的风险。新会话按任务号读取最新进度，按需查看证据。<br>服务端 [Prompt 缓存](https://developers.openai.com/api/docs/guides/prompt-caching)失效后，重新提交的长对话需要再次处理。只补充任务所需的上下文，可以减少这部分输入 Token 开销。 | [使用指南](docs/session-progress.md#目录)<br>[AI 提示词安装](docs/session-progress.md#用-ai-提示词安装)<br>[安装方式](docs/session-progress.md#安装)<br>[快捷命令](docs/session-progress.md#快捷命令) | [SKILL.md](skills/session-progress/SKILL.md) | `请使用自带的安装器，只安装 https://github.com/devilzrc/skills/tree/main/skills/session-progress` |
+| `session-progress` | 本地保存决定、约束和待办，减少压缩或换会话时的遗漏。按任务号续接，按需加载上下文，可减少[提示词缓存](https://developers.openai.com/api/docs/guides/prompt-caching)失效后的重复输入开销。 | [指南](docs/session-progress.md#目录) · [快捷命令](docs/session-progress.md#快捷命令) · [标题同步](docs/session-progress.md#改名并同步进度) | [SKILL.md](skills/session-progress/SKILL.md) | `请使用自带的安装器，只安装 https://github.com/devilzrc/skills/tree/main/skills/session-progress` |

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createServer } from 'node:http';
+import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,7 +17,8 @@ const json = text => JSON.parse(text.split('\n')[0]);
 const read = file => fs.readFileSync(file, 'utf8');
 
 function fixture(t) {
-  const temp = fs.realpathSync(tmpdir());
+  // PowerShell expands Windows short names before passing the working directory to Node.
+  const temp = fs.realpathSync.native(tmpdir());
   const folder = fs.mkdtempSync(path.join(temp, 'session-progress-'));
   t.after(() => {
     // Remove only the exact temporary directory created for this test.
@@ -36,6 +39,7 @@ function run(cwd, args, { thread = '', input, error, home } = {}) {
   const result = spawnSync(process.execPath, args.map(String), {
     cwd, input, encoding: 'utf8', timeout: 15000,
     env: { ...process.env, CODEX_THREAD_ID: thread,
+      ANTIGRAVITY_LS_ADDRESS:'', ANTIGRAVITY_CSRF_TOKEN:'', ANTIGRAVITY_CONVERSATION_ID:'',
       ...(home ? { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex') } : {}) },
     windowsHide: true,
   });
@@ -71,7 +75,7 @@ test('preview, repeat install and uninstall preserve existing instructions and l
   assert.ok(once.endsWith(initial));
   assert.ok(once.includes('“继续1”'));
   assert.ok(once.includes('每轮最终回复前'));
-  assert.ok(once.includes('未绑定的旧会话正常聊天不建档'));
+  assert.ok(once.includes('session:null只表示没有绑定记录'));
   assert.ok(once.includes('压缩后先用 capture current session'));
   assert.ok(once.includes('capture current session --history'));
   const hookFile = path.join(dir, '.codex/hooks.json');
@@ -82,7 +86,7 @@ test('preview, repeat install and uninstall preserve existing instructions and l
   const direct = /progress\.mjs.* compact-hook$/;
   const launcher = /run\.(ps1|sh).* progress compact-hook$/;
   assert.match(hooks.hooks.SessionStart[0].hooks[0].command, useLauncher ? launcher : direct);
-  assert.equal(hooks.hooks.PreCompact[0].matcher, '^(manual|auto)$');
+  assert.equal(hooks.hooks.PreCompact, undefined);
   assert.match(hooks.hooks.Stop[0].hooks[0].command, useLauncher ? /run\.(ps1|sh).* progress save-hook$/ : /progress\.mjs.* save-hook$/);
   assert.ok(read(override).startsWith('\uFEFF'));
   assert.ok(read(override).includes('每轮最终回复前'));
@@ -122,6 +126,74 @@ function jsonFile(file) {
   return JSON.parse(read(file).replace(/^\uFEFF/, ''));
 }
 
+test('a standalone installation includes the skill and its local reference documents', t => {
+  const dir = fixture(t);
+  install(dir);
+  const skill = 'skills/session-progress';
+  const installed = path.join(dir, '.agents', skill);
+  const refs = fs.readdirSync(path.join(root, skill, 'references')).filter(name => name.endsWith('.md'));
+  for (const file of ['SKILL.md', ...refs.map(name => 'references/' + name)]) {
+    const target = path.join(installed, file);
+    const body = read(target);
+    assert.equal(body, read(path.join(root, skill, file)));
+    for (const [, link] of body.matchAll(/\]\(([^)#]+\.md)(?:#[^)]*)?\)/g)) {
+      if (!link.includes('://')) {
+        assert.ok(fs.existsSync(path.resolve(path.dirname(target), link)), file + ' -> ' + link);
+      }
+    }
+  }
+});
+
+test('every installer dependency is tracked in a Git checkout', {skip:!fs.existsSync(path.join(root,'.git'))}, t=>{
+  const dir=fixture(t);
+  install(dir);
+  const prefix='skills/session-progress/';
+  const installed=path.join(dir,'.agents',prefix);
+  const files=fs.readdirSync(installed,{recursive:true}).filter(f=>fs.statSync(path.join(installed,f)).isFile());
+  const result=spawnSync('git',['-C',root,'ls-files','--error-unmatch','--',...files.map(f=>prefix+f.split(path.sep).join('/'))],
+    {encoding:'utf8',windowsHide:true});
+  assert.equal(result.status,0,result.error?.message||result.stderr);
+});
+
+test('abandoned progress locks recover while uncertain and live writers keep their locks',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const saved=openThread(dir,'one',...capture,'--title','First','--summary','History');
+  const lock=path.join(dir,'.scratch/progress/.sessions/write.lock');
+  const dead=run(dir,['-p','process.pid']).trim();
+  fs.writeFileSync(lock,dead,{flag:'wx'});
+  const next=openThread(dir,'one',...capture,'--rev',saved.rev,'--summary','Recovered');
+  assert.notEqual(next.rev,saved.rev);
+  assert.equal(fs.existsSync(lock),false);
+  assert.equal(openThread(dir,'two',...capture,'--title','Second','--summary','Current').task,2);
+  for(const owner of [String(process.pid),'not-a-pid']){
+    fs.writeFileSync(lock,owner);
+    run(dir,[entry,...capture,'--rev',next.rev,'--summary','Blocked'],{thread:'one',error:/无法加锁/});
+    assert.equal(read(lock),owner);
+    assert.equal(openThread(dir,'one',...capture).rev,next.rev);
+  }
+});
+
+test('concurrent saves after a dead writer allocate distinct IDs and release the lock',async t=>{
+  const {home,project,cli,setup}=userFixture(t);
+  setup('--global','--no-compact-hook');
+  const sessions=path.join(project,'.scratch/progress/.sessions');
+  fs.mkdirSync(sessions,{recursive:true});
+  const lock=path.join(sessions,'write.lock');
+  const pid=run(project,['-p','process.pid']).trim();
+  fs.writeFileSync(lock,pid+'@'+hostname());
+  const exec=promisify(execFile);
+  const rows=await Promise.all([1,2,3].map(async n=>{
+    const result=await exec(process.execPath,[cli,...capture,'--title','T'+n,'--summary','S'+n],{
+      cwd:project,encoding:'utf8',windowsHide:true,timeout:12000,
+      env:{...process.env,HOME:home,USERPROFILE:home,CODEX_HOME:path.join(home,'.codex'),CODEX_THREAD_ID:'worker-'+n},
+    });
+    return json(result.stdout);
+  }));
+  assert.deepEqual(rows.map(x=>x.task).sort(),[1,2,3]);
+  assert.equal(fs.existsSync(lock),false);
+});
+
 test('Codex compaction registration is idempotent and preserves other hooks and later edits', t => {
   const dir = fixture(t);
   const config = path.join(mkdir(dir, '.codex'), 'hooks.json');
@@ -145,6 +217,38 @@ test('Codex compaction registration is idempotent and preserves other hooks and 
   install(dir,'--uninstall');
   settings.hooks.Stop.push(newer);
   assert.deepEqual(jsonFile(config),settings);
+});
+
+test('updating removes only the recorded PreCompact group and preserves user hooks', t => {
+  const dir = fixture(t);
+  const file = path.join(mkdir(dir, '.codex'), 'hooks.json');
+  const manifest = path.join(dir, '.agents/session-progress.json');
+  const user = {hooks:[{type:'command',command:'echo user'}]};
+  fs.writeFileSync(file, JSON.stringify({hooks:{PreCompact:[user]}}));
+  install(dir);
+  const config = jsonFile(file);
+  const prior = jsonFile(manifest);
+  const legacy = {matcher:'^(manual|auto)$',hooks:[{
+    ...config.hooks.Stop[0].hooks[0], statusMessage:'Session Progress · Check save before compaction',
+  }]};
+  prior.codexHooks[0].events.PreCompact = {
+    hadEvent:true, signature:createHash('sha256').update(JSON.stringify(legacy)).digest('hex'),
+  };
+  fs.writeFileSync(manifest, JSON.stringify(prior));
+  const old = JSON.stringify({hooks:{...config.hooks,PreCompact:[user,legacy]}});
+  const edited = old.replace('Check save before compaction','custom check');
+  fs.writeFileSync(file, edited);
+  run(dir,[installer,dir,'--update'],{error:/PreCompact/});
+  assert.equal(read(file),edited);
+  fs.writeFileSync(file, old);
+  install(dir,'--update','--dry-run');
+  assert.equal(read(file),old);
+  install(dir,'--update');
+  assert.deepEqual(jsonFile(file).hooks,{...config.hooks,PreCompact:[user]});
+  assert.equal(jsonFile(manifest).codexHooks[0].events.PreCompact,undefined);
+  assert.match(install(dir,'--update'),/无需修改/);
+  install(dir,'--uninstall');
+  assert.deepEqual(jsonFile(file),{hooks:{PreCompact:[user]}});
 });
 
 test('existing manual compact hooks remain user-owned, invalid JSON fails before installation and opt-out works', t => {
@@ -214,7 +318,8 @@ test('inline Codex hooks use the same TOML file, keep trust state and preserve u
     install(dir);
     const once = read(file);
     assert.ok(once.startsWith(original));
-    assert.equal(once.split('Session Progress · ').length-1,4);
+    assert.equal(once.split('Session Progress · ').length-1,3);
+    assert.ok(!once.includes('[[hooks.PreCompact]]'));
     assert.equal(once.split('[[hooks.SessionStart]]').length-1,2);
     assert.ok(!fs.existsSync(path.join(dir,'.codex/hooks.json')));
     assert.match(install(dir,'--update'),/无需修改/);
@@ -294,7 +399,7 @@ test('each layer chooses its own source and uninstall keeps all user hooks', t =
   assert.ok(!fs.existsSync(path.join(dir,'hooks.json')));
   const managed=read(config);
   assert.ok(managed.startsWith(original));
-  assert.equal(managed.split('Session Progress · ').length-1,4);
+  assert.equal(managed.split('Session Progress · ').length-1,3);
   execute(project,[installer,'--project',project]);
   assert.ok(jsonFile(path.join(project,'.codex/hooks.json')).hooks.Stop);
   assert.equal(read(config),managed);
@@ -431,7 +536,7 @@ test('Windows fallback works without a PATH node and rechecks the client on late
   {skip:process.platform!=='win32'}, t => {
     const {home,project}=userFixture(t);
     const shell=path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe');
-    const env={...process.env, USERPROFILE:home, HOME:home, APPDATA:home, LOCALAPPDATA:home, ProgramFiles:home,
+    const env={...process.env, USERPROFILE:home, HOME:home, APPDATA:home, LOCALAPPDATA:home,
       CODEX_HOME:path.join(home,'.codex'), CODEX_THREAD_ID:''};
     for (const name of Object.keys(env)) {
       if (name.toLowerCase()==='path') {
@@ -446,7 +551,15 @@ test('Windows fallback works without a PATH node and rechecks the client on late
       assert.equal(result.status,code,result.error?.message || result.stderr || result.stdout);
       return result.stdout+result.stderr;
     }
-    const setup=['-File',path.join(scriptRoot,'run.ps1'),'install','--global'];
+    // Windows restores ProgramFiles at process startup. Isolate it inside the test shell.
+    const wrapper=path.join(home,'isolated.ps1');
+    fs.writeFileSync(wrapper,[
+      'param([string]$Runner)',
+      '$env:ProgramFiles = $env:USERPROFILE',
+      '& $Runner @args',
+      'exit $LASTEXITCODE',
+    ].join('\r\n'));
+    const setup=['-File',wrapper,path.join(scriptRoot,'run.ps1'),'install','--global'];
     assert.match(invoke(setup,'',1),/Node\.js 18\.3/);
     assert.ok(!fs.existsSync(path.join(home,'.agents')));
     const cache=path.join(home,'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe');
@@ -458,14 +571,16 @@ test('Windows fallback works without a PATH node and rechecks the client on late
     assert.match(command,/run\.ps1.*progress compact-hook/);
     assert.ok(!command.includes('codex-primary-runtime'));
     const ag=jsonFile(path.join(home,'.gemini/config/hooks.json'))['session-progress'].SessionStart[0].command;
-    assert.match(ag,/run\.ps1.* -e /);
+    assert.match(ag,/run\.ps1.* progress ag-start$/);
     const alternative=path.join(home,'OpenAI/Codex/runtimes/cua_node/new-version/bin/node.exe');
     fs.mkdirSync(path.dirname(alternative),{recursive:true});
     fs.renameSync(cache,alternative);
     const hook=invoke(['-NonInteractive','-Command',command],
       JSON.stringify({hook_event_name:'SessionStart',session_id:'session',source:'startup',cwd:project}));
     assert.match(hook,/Follow the installed/);
-    assert.match(invoke([...setup,'--update']),/无需修改/);
+    const updated=invoke([...setup,'--update']);
+    assert.match(updated,/cua_node/);
+    assert.match(updated,/无需修改/);
     invoke([...setup,'--uninstall']);
     assert.ok(!fs.existsSync(config));
   });
@@ -525,6 +640,25 @@ test('global commands use the nearest checkout and keep same-name projects separ
   setup('--global');
   assert.equal(json(task(sub,'read','1-1')).file,a.file);
   assert.ok(!fs.existsSync(path.join(home,'.scratch')));
+});
+
+test('upgrade preserves a cleared Codex entry and keeps desktop instructions in the startup hook', t => {
+  const {home,project,cli,execute,setup,base} = userFixture(t);
+  setup('--global');
+  const file = path.join(home,'.codex/AGENTS.md');
+  const other = path.join(home,'.gemini/config/AGENTS.md');
+  const before = read(other);
+  fs.writeFileSync(file, '');
+  execute(project,[nextVersion(base),'--global','--update']);
+  assert.equal(read(file),'');
+  assert.equal(read(other),before);
+  const event = {hook_event_name:'SessionStart',source:'startup',session_id:'current',cwd:project};
+  const start = extra => json(execute(project,[cli,'compact-hook'],{input:JSON.stringify({...event,...extra})}));
+  const prompt = start({}).hookSpecificOutput.additionalContext;
+  assert.match(prompt,/read_thread.*--codex-app start --auto.*set_thread_title/);
+  assert.deepEqual(start({agent_id:'child'}),{});
+  assert.deepEqual(start({source:'resume'}),{});
+  assert.deepEqual(start({source:'fork'}),{});
 });
 
 test('global shared numbering reopens standalone data and keeps the registration through updates', t => {
@@ -662,42 +796,100 @@ test('installation picker offers both scopes, preserves foreign instructions and
   execute(project,[installer,'--project',project,'--global'],{error:/--global/});
 });
 
+// Run the installed definition with an isolated profile, just as the client launches it.
+function runAgHook(home, cwd, command, event) {
+  const windows=process.platform==='win32';
+  const result=spawnSync(windows ? process.env.ComSpec : '/bin/sh',
+    windows ? ['/d','/s','/c','"'+command+'"'] : ['-c',command], {
+      cwd, input:JSON.stringify(event), windowsHide:true, windowsVerbatimArguments:windows, timeout:15000,
+      encoding:'utf8',env:{...process.env,HOME:home,USERPROFILE:home,CODEX_HOME:path.join(home,'.codex'),CODEX_THREAD_ID:''},
+    });
+  assert.equal(result.status,0,result.stderr);
+  return JSON.parse(result.stdout);
+}
+
 test('Antigravity startup only hints for new main chats and preserves user hooks',t=>{
-  const {home,project,cli,execute,setup}=userFixture(t);
+  const {home,project,setup}=userFixture(t);
   const pathToFile=path.join(home,'.gemini/config/hooks.json');
   fs.mkdirSync(path.dirname(pathToFile),{recursive:true});
   const personal={personal:{enabled:false}};
   fs.writeFileSync(pathToFile,JSON.stringify(personal));
   setup('--global');
-  const command=jsonFile(pathToFile)['session-progress'].SessionStart[0].command;
-  const prefix=useLauncher ? launcherCommand(path.dirname(cli),true) : 'node';
-  assert.ok(command.startsWith(prefix+' -e "'));
-  const js=command.slice(prefix.length).match(/^ -e "([^"]+)"$/)[1];
-  const hook = edits=>execute(project,['-e',js],{input:JSON.stringify({
-    hookEventName:'SessionStart',conversationId:'abc',rootConversationId:'abc',cwd:project,
-    lastUserInput:'private',...edits})});
-  const text=hook({});
-  assert.equal(json(text).injectSteps.length,1);
-  assert.doesNotMatch(text,/private/);
-  const id='01234567-0000-7000-8000-000000000001';
-  const native=hook({conversationId:id,rootConversationId:id,
-    transcriptPath:'~/.gemini/antigravity/brain/'+id+'/.system_generated/logs/transcript.jsonl'});
-  assert.ok(native.includes('--ag app:'+id));
-  assert.doesNotMatch(native,/private|brain/);
-  assert.equal(hook({rootConversationId:'other'}),'');
-  assert.equal(hook({hookEventName:'Stop'}),'');
+  const config=jsonFile(pathToFile)['session-progress'];
+  assert.match(read(path.join(home,'.gemini/config/AGENTS.md')),/首条回复.*--ag.*ConversationService.*Stop/);
+  const command=config.SessionStart[0].command;
+  const id='01234567-abcd-7000-8000-000000000001';
+  const stem='~/.gemini/antigravity/brain/'+id;
+  const log=stem+'/.system_generated/logs/transcript.jsonl';
+  const hook = edits=>runAgHook(home,home,command,{
+    hookEventName:'SessionStart',conversationId:id,rootConversationId:id,cwd:project,
+    lastUserInput:'private text',...edits});
+  for (const [kind,edits] of [
+    ['app',{transcriptPath:log}],
+    ['app',{transcriptPath:log.replaceAll('/','\\'),artifactDirectoryPath:stem}],
+    ['app',{transcriptPath:log.replace('transcript.jsonl','transcript_full.jsonl')}],
+    ['app',{artifactDirectoryPath:stem+'/'}],
+    ['app',{artifactDirectoryPath:stem,transcriptPath:'transcript.jsonl'}],
+    ['cli',{artifactDirectoryPath:stem.replace('antigravity','antigravity-cli')}],
+    ['ide',{transcriptPath:log.replace('antigravity','antigravity-ide')}],
+    ['app',{conversationId:id.toUpperCase(),rootConversationId:id.toUpperCase(),transcriptPath:log}],
+  ]) {
+    const text=hook(edits).injectSteps[0].systemMessage.systemMessage;
+    assert.ok(text.includes('--ag '+kind+':'+id));
+    assert.match(text,/start --auto/);
+    assert.match(text,/first reply/);
+    assert.doesNotMatch(text,/private text|brain|substantive|Do not change the sidebar/i);
+    assert.match(text,/ConversationService/);
+  }
+  for (const edits of [{},{transcriptPath:log.replace(id,'wrong')},
+    {transcriptPath:log,artifactDirectoryPath:stem.replace('antigravity','antigravity-cli')},
+    {transcriptPath:log,artifactDirectoryPath:stem.replace('001','002')}]) {
+    assert.doesNotMatch(JSON.stringify(hook(edits)),/--ag |start --auto|private text/);
+  }
+  for (const edits of [{rootConversationId:'other'},{rootConversationId:undefined},{cwd:''},{hookEventName:'Stop'}]) {
+    assert.deepEqual(hook(edits),{});
+  }
+  assert.match(config.Stop[0].command,/ag-stop$/);
+  assert.match(setup('--global','--update'),/无需修改/);
   assert.deepEqual(fs.readdirSync(project),[]);
   setup('--global','--uninstall');
   assert.deepEqual(jsonFile(pathToFile),personal);
 });
 
+test('Antigravity project hooks select the event workspace and protect changed definitions',t=>{
+  const {home,project,execute}=userFixture(t);
+  const script=path.join(project,entry);
+  const file=path.join(project,'.agents/hooks.json');
+  const setup=(...args)=>execute(home,[installer,'--project',project,...args]);
+  setup();
+  const config=jsonFile(file);
+  const id='11111111-aaaa-4000-bbbb-112233445566';
+  const event={hookEventName:'SessionStart',cwd:project,conversationId:id,rootConversationId:id,
+    artifactDirectoryPath:'~/.gemini/antigravity-ide/brain/'+id};
+  const start=config['session-progress'].SessionStart[0].command;
+  assert.ok(JSON.stringify(runAgHook(home,home,start,event)).includes('--ag ide:'+id));
+  assert.deepEqual(runAgHook(home,project,start,{...event,cwd:home}),{});
+  assert.ok(!fs.existsSync(path.join(project,'.scratch/progress')));
+  const before=read(file);
+  config['session-progress'].Stop[0].command='echo edited';
+  fs.writeFileSync(file,JSON.stringify(config));
+  execute(home,[installer,'--project',project,'--update'],{error:/Antigravity Hook/});
+  assert.equal(jsonFile(file)['session-progress'].Stop[0].command,'echo edited');
+  assert.ok(fs.existsSync(script));
+  fs.writeFileSync(file,before);
+  setup('--uninstall');
+  assert.ok(!fs.existsSync(file));
+  setup('--no-compact-hook');
+  assert.ok(!fs.existsSync(file));
+});
 
-function agFixture(t, kind = 'app') {
+
+function agFixture(t, kind = 'app', withHooks = false) {
   let db;
   t.after(()=>db?.close());
   const {home,project,cli,execute,setup}=userFixture(t);
-  setup('--global','--no-compact-hook');
-  const dir=path.join(home,'.gemini',kind==='app'?'antigravity':'antigravity-cli');
+  setup('--global',...(withHooks ? [] : ['--no-compact-hook']));
+  const dir=path.join(home,'.gemini',kind==='app'?'antigravity':'antigravity-'+kind);
   fs.mkdirSync(path.join(dir,'conversations'),{recursive:true});
   const {DatabaseSync}=process.getBuiltinModule('node:sqlite');
   db=new DatabaseSync(path.join(dir,'conversation_summaries.db'));
@@ -718,7 +910,7 @@ function agFixture(t, kind = 'app') {
     fs.writeFileSync(path.join(dir,'conversations',id(n)+'.db'),'');
     fs.mkdirSync(logs(n),{recursive:true});
     fs.writeFileSync(file(n),[
-      {type:'USER_INPUT',source:'USER_EXPLICIT',content:'public request '+n},
+      {type:'USER_INPUT',source:'USER_EXPLICIT',content:'public request '+n,created_at:new Date().toISOString()},
       {type:'PLANNER_RESPONSE',source:'MODEL',content:'answer '+n,thinking:'omit-me',tool_calls:[{args:'omit-me'}]},
     ].map((x,step_index)=>JSON.stringify({...x,step_index,status:'DONE'})+'\n').join(''));
   }
@@ -735,6 +927,531 @@ function agFixture(t, kind = 'app') {
 }
 
 const agTest={skip:!process.getBuiltinModule?.('node:sqlite')};
+
+test('Antigravity accepts a Windows drive case change but still rejects other checkouts', {
+  skip:agTest.skip || process.platform !== 'win32'
+}, t => {
+  const {project,home,cli,cmd,db,id,execute,runAs} = agFixture(t);
+  mkdir(project,'.git');
+  const nested = mkdir(project,'nested');
+  mkdir(nested,'.git');
+  const setRoot = dir => {
+    const uri = pathToFileURL(dir).href.replace(/^file:\/\/\/([a-z]):/i, (_,drive) =>
+      'file:///'+drive.toLowerCase()+'%3A');
+    db.prepare('UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?').run(JSON.stringify([uri]),id(1));
+  };
+  setRoot(project);
+  assert.equal(cmd(1,...capture).session,null);
+  const first = cmd(1,'start','--auto','Drive');
+  assert.equal(first.session,1);
+  const lower = project[0].toLowerCase()+project.slice(1);
+  const current = json(execute(lower,[cli,'--ag','app:'+id(1),...capture]));
+  assert.equal(current.session,first.session);
+  assert.equal(current.rev,first.rev);
+  assert.equal(cmd(1,'list').length,1);
+  for (const dir of [nested,home]) {
+    setRoot(dir);
+    runAs(1,capture,{error:/Antigravity 会话不属于当前工作副本/});
+  }
+  setRoot(project);
+  assert.equal(cmd(1,...capture).rev,first.rev);
+});
+
+test('Windows keeps legacy drive bindings and rejects a second case variant', {
+  skip:process.platform !== 'win32'
+}, t => {
+  const {project,setup,cli,execute} = userFixture(t);
+  setup('--global','--no-compact-hook');
+  mkdir(project,'.git');
+  const thread = 'original';
+  const saved = json(execute(project,[cli,...capture,'--title','Legacy','--summary','Keep'],{thread}));
+  const sessions = path.join(project,'.scratch/progress/.sessions');
+  const record = path.join(sessions,'1.json');
+  const initial = jsonFile(record);
+  const lower = project[0].toLowerCase()+project.slice(1);
+  const upper = project[0].toUpperCase()+project.slice(1);
+  const pointer = root => path.join(sessions,'thread-'+createHash('sha256').update(root+'\0'+thread).digest('hex').slice(0,20));
+  if (initial.workspace !== lower) {
+    fs.renameSync(pointer(initial.workspace),pointer(lower));
+    fs.writeFileSync(record,JSON.stringify({...initial,workspace:lower}));
+  }
+  const before = read(record);
+  assert.equal(json(execute(upper,[cli,...capture],{thread})).rev,saved.rev);
+  assert.equal(json(execute(upper,[cli,'list'])).length,1);
+  assert.equal(read(record),before);
+  assert.ok(!fs.existsSync(pointer(upper)));
+  fs.writeFileSync(pointer(upper),'2');
+  execute(upper,[cli,...capture],{thread,error:/冲突/});
+  assert.equal(read(record),before);
+});
+test('Antigravity keeps local capture and resume when the native title service is unavailable',agTest,t=>{
+  const {home,project,cli,execute,id,file,add,db,cmd}=agFixture(t,'ide',true);
+  const config=jsonFile(path.join(home,'.gemini/config/hooks.json'))['session-progress'];
+  const tag=n=>{
+    const result=runAgHook(home,home,config.SessionStart[0].command,{hookEventName:'SessionStart',
+      conversationId:id(n),rootConversationId:id(n),cwd:project,transcriptPath:file(n)});
+    return result.injectSteps[0].systemMessage.systemMessage.match(/--ag (ide:[0-9a-f-]+)/)[1];
+  };
+  const run=(key,...args)=>json(execute(project,[cli,'--ag',key,...args]));
+  const main=tag(1);
+  assert.equal(run(main,...capture).session,null);
+  const task=run(main,'start','--auto','只读咨询');
+  assert.equal(task.title,'[1] 只读咨询');
+  assert.equal(task.titlePending,true);
+  assert.match(task.titleWarning,/--sync-title/);
+  const saved=run(main,...capture,'--rev',task.rev,'--summary','Keep me');
+  assert.equal(run(main,'start','--auto','No duplicate').rev,saved.rev);
+  add(2);
+  const next=run(tag(2),'resume','1');
+  assert.equal(next.title,'[1-1] 只读咨询');
+  assert.equal(next.file,saved.file);
+  assert.equal(cmd(2,...capture).session,'1-1');
+  assert.equal(db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id=?').get(id(2)).title,'Chat 2');
+  assert.ok(read(task.file).includes('Keep me'));
+});
+
+// Serve only the two conversation methods in an isolated profile. Do not use the caller's service.
+async function agTitleFixture(t, kind='app') {
+  const ctx=agFixture(t,kind);
+  const {id,project,home,cli}=ctx;
+  const calls=[];
+  const titles=new Map();
+  const options={};
+  const server=createServer(async (req,res)=>{
+    let jsonText='';
+    for await (const chunk of req) {
+      jsonText+=chunk;
+    }
+    const body=JSON.parse(jsonText);
+    const key=body.conversationId;
+    const method=req.url.split('/').at(-1);
+    calls.push({method,body});
+    assert.equal(req.method,'POST');
+    assert.equal(req.url,'/product.v1.ConversationService/'+method);
+    assert.equal(req.headers['connect-protocol-version'],'1');
+    assert.equal(req.headers['x-antigravity-csrf-token'],'fixture-only');
+    assert.match(req.headers['content-type'],/^application\/json/);
+    if (options.fail) {
+      res.writeHead(options.fail,{location:'/unexpected'});
+      res.end('fixture-only private error');
+      return;
+    }
+    if (options.stalled) {
+      return;
+    }
+    if (options.malformed) {
+      res.end('private error');
+      return;
+    }
+    if (method==='UpdateConversation') {
+      assert.deepEqual(Object.keys(body).sort(),['annotations','conversationId']);
+      assert.deepEqual(Object.keys(body.annotations),['title']);
+      if (!options.ignore) {
+        titles.set(key,body.annotations.title);
+      }
+    } else {
+      assert.equal(method,'GetConversation');
+      assert.deepEqual(body,{conversationId:key});
+      if (options.race && calls.length===2) {
+        titles.set(key,'another edit');
+      }
+    }
+    res.setHeader('content-type','application/json');
+    const conversation={
+      id:options.wrongId ? id(99) : key,
+      metadata:{projectId:options.project ?? 'test-project',rootConversationId:options.child ? id(99) : key},
+      annotations:{title:titles.get(key),archived:!!options.archived,pinned:true,tags:['keep']},
+      state:{summary:'Generated summary',runState:'RUN_STATE_IDLE'},
+    };
+    options.respond?.(conversation,method);
+    res.end(JSON.stringify(conversation));
+  });
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const exec=promisify(execFile);
+  const address='127.0.0.1:'+server.address().port;
+  async function invoke(n,args,overrides={},rows) {
+    const pending=exec(process.execPath,[cli,'--ag',kind+':'+id(n),...args.map(String)],{
+      cwd:project,encoding:'utf8',windowsHide:true,timeout:10000,
+      env:{...process.env,HOME:home,USERPROFILE:home,CODEX_HOME:path.join(home,'.codex'),CODEX_THREAD_ID:'',
+        ANTIGRAVITY_LS_ADDRESS:address,ANTIGRAVITY_CSRF_TOKEN:'fixture-only',
+        ANTIGRAVITY_CONVERSATION_ID:id(n),ANTIGRAVITY_PROJECT_ID:'test-project',...overrides},
+    });
+    if (rows) {
+      pending.child.stdin.end(JSON.stringify(rows));
+    }
+    const result=await pending;
+    assert.doesNotMatch(result.stdout+result.stderr,/fixture-only|private error/);
+    return json(result.stdout);
+  }
+  return {...ctx,invoke,calls,titles,options};
+}
+
+test('Antigravity verifies native titles on start, resume, explicit rename and capture',agTest,async t=>{
+  const {invoke,calls,titles,add,id,db}=await agTitleFixture(t);
+  const first=await invoke(1,['start','--auto','导出排查']);
+  assert.equal(first.titlePending,false);
+  assert.equal(titles.get(id(1)),'[1] 导出排查');
+  assert.equal(calls.at(-1).method,'GetConversation');
+  assert.equal(calls.filter(c=>c.method==='UpdateConversation').length,1);
+  const saved=await invoke(1,[...capture,'--rev',first.rev,'--summary','Keep facts']);
+  const count=calls.length;
+  await invoke(1,capture);
+  await invoke(1,[...capture,'--history']);
+  await invoke(1,['list']);
+  await invoke(1,['read',1]);
+  await assert.rejects(invoke(1,[...capture,'--rev','stale','--sync-title']),/更新/);
+  await assert.rejects(invoke(1,[...capture,'--rev',saved.rev,'--rename','[9] Wrong']),/编号/);
+  await assert.rejects(invoke(1,[...capture,'--rev',saved.rev,'--rename','token=omit-me']),/脱敏/);
+  assert.equal(calls.length,count);
+  assert.equal((await invoke(1,[...capture,'--sync-title'])).titlePending,false);
+  assert.equal(calls.filter(c=>c.method==='UpdateConversation').length,1);
+  add(2);
+  const resumed=await invoke(2,['resume','1']);
+  assert.equal(titles.get(id(2)),'[1-1] 导出排查');
+  const renamed=await invoke(2,[...capture,'--rev',resumed.rev,'--rename','修复 "分页"']);
+  assert.equal(renamed.titlePending,false);
+  assert.equal(titles.get(id(2)),'[1-1] 修复 "分页"');
+  assert.equal(titles.get(id(1)),'[1] 导出排查');
+  assert.match(read(saved.file),/^# 修复 "分页"[\s\S]*Keep facts/);
+  add(3);
+  titles.set(id(3),'原会话标题');
+  const page=await invoke(3,[...capture,'--history']);
+  const created=await invoke(3,[...capture,'--title','备用标题','--summary','Saved','--through',page.through]);
+  assert.equal(created.title,'[2] 原会话标题');
+  assert.equal(titles.get(id(3)),created.title);
+  assert.match(read(created.file),/^# 原会话标题\n/);
+  assert.equal((await invoke(3,[...capture,'--history'])).rows,0);
+  assert.equal(db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id=?').get(id(3)).title,'Chat 3');
+});
+
+test('Antigravity keeps local data on title failure and retries without re-enrollment',agTest,async t=>{
+  const {invoke,id,titles,calls,options}=await agTitleFixture(t,'cli');
+  options.fail=403;
+  const saved=await invoke(1,[...capture,'--title','First','--summary','Local']);
+  assert.equal(saved.titlePending,true);
+  assert.match(saved.titleWarning,/403/);
+  assert.match(read(saved.file),/Local/);
+  options.fail=0;
+  options.ignore=true;
+  const failed=await invoke(1,[...capture,'--rev',saved.rev,'--rename','Changed']);
+  assert.equal(failed.titlePending,true);
+  assert.match(failed.titleWarning,/回读/);
+  assert.match(read(saved.file),/^# Changed\n/);
+  options.ignore=false;
+  const verified=await invoke(1,[...capture,'--sync-title']);
+  assert.equal(verified.session,saved.session);
+  assert.equal(verified.titlePending,false);
+  assert.equal(titles.get(id(1)),'[1] Changed');
+  assert.equal((await invoke(1,['list'])).length,1);
+  assert.equal(calls.filter(c=>c.method==='UpdateConversation').length,2);
+});
+
+test('Antigravity title-only retry preserves an original name and cannot write on timeout',agTest,async t=>{
+  const {invoke,id,titles,calls,options}=await agTitleFixture(t);
+  titles.set(id(1),'保留原名');
+  options.stalled=true;
+  const initial=await invoke(1,[...capture,'--title','临时标题','--summary','Saved']);
+  assert.equal(initial.titlePending,true);
+  assert.ok(calls.length && calls.every(c=>c.method==='GetConversation'));
+  options.stalled=false;
+  const synced=await invoke(1,[...capture,'--sync-title','--rev',initial.rev]);
+  assert.equal(synced.title,'[1] 保留原名');
+  assert.equal(synced.titlePending,false);
+  assert.equal(synced.file,initial.file);
+  assert.match(read(initial.file),/^# 保留原名[\s\S]*Saved/);
+  const checked=await invoke(1,[...capture,'--rev',synced.rev,'--summary','Later']);
+  assert.equal(checked.title,synced.title);
+  assert.equal(calls.filter(c=>c.method==='UpdateConversation').length,1);
+});
+
+test('Antigravity never writes foreign, archived, conflicting or concurrently edited titles',agTest,async t=>{
+  const {invoke,id,titles,calls,options,add}=await agTitleFixture(t);
+  const sync=[...capture,'--sync-title'];
+  const task=await invoke(1,['start','--auto','Target'],{ANTIGRAVITY_LS_ADDRESS:'example.invalid:1234'});
+  assert.equal(task.titlePending,true);
+  assert.equal(calls.length,0);
+  await assert.rejects(invoke(2,['start','--auto','Wrong'],{ANTIGRAVITY_CONVERSATION_ID:id(1)}),/会话/);
+  for (const env of [{ANTIGRAVITY_CSRF_TOKEN:''},{ANTIGRAVITY_CONVERSATION_ID:''}]) {
+    assert.equal((await invoke(1,sync,env)).titlePending,true);
+  }
+  assert.equal(calls.length,0);
+  for (const invalid of [{wrongId:true},{child:true},{project:'other'},{archived:true},{fail:302},
+    {malformed:true},{race:true}]) {
+    calls.length=0;
+    Object.assign(options,invalid);
+    assert.equal((await invoke(1,sync)).titlePending,true);
+    assert.ok(calls.length && calls.every(c=>c.method==='GetConversation'));
+    for (const key of Object.keys(invalid)) {
+      delete options[key];
+    }
+  }
+  titles.set(id(1),'[99] Other');
+  assert.equal((await invoke(1,sync)).titlePending,true);
+  assert.ok(calls.every(c=>c.method==='GetConversation'));
+  add(2);
+  const count=calls.length;
+  await invoke(2,['capture','all','sessions']);
+  assert.equal(calls.length,count);
+});
+
+test('Antigravity bulk sync numbers only confirmed chats and preserves the archive flag',agTest,async t=>{
+  const {invoke,calls,titles,add,id,cmd,append,db,options}=await agTitleFixture(t);
+  add(2);
+  add(3,{archived:1});
+  add(4);
+  titles.set(id(2),'Chat 2');
+  options.respond=chat=>{
+    if (chat.id===id(3)) {
+      chat.annotations.archived=true;
+      chat.state.summary='Chat 3';
+    }
+  };
+  const args=[...bulk,'--sync-titles','--include-archived'];
+  const plan=await invoke(1,args);
+  assert.equal(plan.localOnly,false);
+  assert.equal(plan.rows.length,3);
+  append(1,2,'confirm two chats including the archive');
+  const selected=['Chat 2','Chat 3'].map(title=>plan.rows.find(x=>x.title===title));
+  await invoke(1,[...args,...selected.flatMap(x=>['--confirm',x.key])]);
+  const page=await invoke(1,[...args,...selected.flatMap(x=>['--read',x.key])]);
+  assert.ok(page.every(x=>x.ticket));
+  assert.equal(calls.length,0);
+  const rows=page.map(({ticket})=>({ticket,summary:'保留进度',title:'备用标题',conversationId:id(4)}));
+  const apply=()=>invoke(1,[...args,'--apply','--stdin'],{},rows);
+  const result=await apply();
+  assert.deepEqual(result.map(x=>x.status),['saved','saved']);
+  for (const [i,n] of [2,3].entries()) {
+    const saved=cmd(n,...capture);
+    assert.equal(saved.title,'['+result[i].task+'] Chat '+n);
+    assert.equal(saved.archived,n===3);
+    assert.match(read(saved.file),/保留进度/);
+    assert.equal(titles.get(id(n)),saved.title);
+    const requests=calls.filter(c=>c.body.conversationId===id(n));
+    assert.deepEqual(requests.map(c=>c.method),['GetConversation','GetConversation','UpdateConversation','GetConversation']);
+    assert.equal(db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id=?').get(id(n)).title,'Chat '+n);
+  }
+  assert.ok(!calls.some(c=>c.body.conversationId===id(4)));
+  assert.equal(titles.size,2);
+  const count=calls.length;
+  assert.ok((await apply()).every(x=>x.status==='skipped'));
+  assert.equal(calls.length,count);
+});
+
+test('Antigravity bulk retries only failed titles from this preview without creating another task',agTest,async t=>{
+  const {invoke,calls,titles,add,id,cmd,append,options}=await agTitleFixture(t,'cli');
+  for (const n of [2,3,4,5]) {
+    add(n);
+    titles.set(id(n),'Chat '+n);
+  }
+  const args=[...bulk,'--sync-titles'];
+  const {rows}=await invoke(1,args);
+  const key=n=>rows.find(x=>x.title==='Chat '+n).key;
+  const status=()=>invoke(1,[...bulk,'--status']);
+  await invoke(1,[...args,...[2,3,4].flatMap(n=>['--confirm',key(n)])]);
+  const page=await invoke(1,[...args,...[2,3,4].flatMap(n=>['--read',key(n)])]);
+  options.ignore=true;
+  const saved=await invoke(1,[...args,'--apply','--stdin'],{},page.map(({ticket})=>({ticket,summary:'Keep me'})));
+  assert.ok(saved.every(x=>x.status==='title-pending' && /回读/.test(x.error)));
+  assert.equal((await status()).titlePending,3);
+  const original=cmd(2,...capture);
+  const before=read(original.file);
+  assert.match(before,/Keep me/);
+  options.ignore=false;
+  append(3,2,'new request');
+  const changed=cmd(4,...capture);
+  cmd(4,...capture,'--rev',changed.rev,'--summary','Another task update');
+  const retry=(...keys)=>invoke(1,[...bulk,...keys.flatMap(k=>['--retry-title',k])]);
+  calls.length=0;
+  const results=await retry(key(3),key(4),key(5),'unknown',key(2));
+  assert.deepEqual(results.map(x=>x.status),['skipped','skipped','skipped','skipped','saved']);
+  assert.equal(results.at(-1).task,original.session);
+  assert.equal(titles.get(id(2)),original.title);
+  assert.equal(read(original.file),before);
+  assert.deepEqual(calls.filter(x=>x.method==='UpdateConversation').map(x=>x.body.conversationId),[id(2)]);
+  assert.equal((await retry(key(2)))[0].status,'skipped');
+  const final=await status();
+  assert.deepEqual([final.saved,final.titlePending,final.remaining],[3,2,0]);
+  assert.equal(cmd(1,'list').length,3);
+});
+
+test('Antigravity bulk verifies a lost response without a second write or a new number',agTest,async t=>{
+  const {invoke,calls,titles,options,add,db,id,cmd}=await agTitleFixture(t);
+  add(2);
+  add(3);
+  const setName=(n,title)=>db.prepare('UPDATE conversation_summaries SET title=? WHERE conversation_id=?').run(title,id(n));
+  setName(3,'[99] Chat 3');
+  titles.set(id(2),'Chat 2');
+  titles.set(id(3),'[99] Chat 3');
+  const args=[...bulk,'--sync-titles'];
+  const {rows}=await invoke(1,args);
+  const a=rows.find(x=>x.title==='Chat 2').key;
+  const b=rows.find(x=>x.title==='Chat 3').key;
+  await invoke(1,[...args,'--confirm','all']);
+  const page=await invoke(1,[...args,'--read',a,'--read',b]);
+  options.respond=(chat,method)=>{
+    if (method==='UpdateConversation') {
+      setName(2,chat.annotations.title);
+      options.fail=403;
+    }
+  };
+  const submit=(i)=>invoke(1,[...args,'--apply','--stdin'],{},[{ticket:page[i].ticket,summary:'Captured'}]);
+  const [pending]=await submit(0);
+  assert.equal(pending.status,'title-pending');
+  assert.match(pending.error,/403/);
+  options.fail=0;
+  const [conflict]=await submit(1);
+  assert.equal(conflict.status,'title-pending');
+  assert.match(conflict.error,/编号/);
+  const [verified]=await invoke(1,[...bulk,'--retry-title',a]);
+  assert.equal(verified.status,'saved');
+  assert.equal(verified.task,pending.task);
+  assert.equal(verified.title,cmd(2,...capture).title);
+  assert.equal(titles.get(id(3)),'[99] Chat 3');
+  assert.equal(calls.filter(c=>c.method==='UpdateConversation').length,1);
+});
+
+test('Antigravity bulk rejects native races, unknown state, other projects and archive conflicts',agTest,async t=>{
+  const {invoke,calls,titles,add,id,options}=await agTitleFixture(t,'ide');
+  const ids=[2,3,4,5,6];
+  for (const n of ids) {
+    add(n);
+    titles.set(id(n),'Chat '+n);
+  }
+  const args=[...bulk,'--sync-titles'];
+  const {rows}=await invoke(1,args);
+  await invoke(1,[...args,'--confirm','all']);
+  const page=await invoke(1,[...args,...ids.flatMap(n=>['--read',rows.find(x=>x.title==='Chat '+n).key])]);
+  let count=0;
+  options.respond=chat=>{
+    if (chat.id===id(2) && ++count===2) {
+      chat.annotations.title='Manual edit';
+    }
+    if (chat.id===id(3)) {
+      delete chat.state.runState;
+    }
+    if (chat.id===id(4)) {
+      chat.metadata.projectId='another-project';
+    }
+    if (chat.id===id(5)) {
+      chat.annotations.archived=true;
+    }
+  };
+  const saved=await invoke(1,[...args,'--apply','--stdin'],{ANTIGRAVITY_PROJECT_ID:''},
+    page.map(({ticket})=>({ticket,summary:'Local'})));
+  assert.deepEqual(saved.map(x=>x.status),['title-pending','title-pending','title-pending','title-pending','saved']);
+  assert.deepEqual(calls.filter(x=>x.method==='UpdateConversation').map(x=>x.body.conversationId),[id(6)]);
+  assert.equal(titles.get(id(6)),'['+saved.at(-1).task+'] Chat 6');
+});
+
+test('Antigravity Stop requests one bounded recheck for a verified unsaved turn only',agTest,t=>{
+  const {project,home,cmd,id,file,append,flag,db}=agFixture(t,'app',true);
+  const hooks=jsonFile(path.join(home,'.gemini/config/hooks.json'))['session-progress'];
+  const event={hookEventName:'Stop',executionNum:0,terminationReason:'NO_TOOL_CALL',continuationActive:false,
+    fullyIdle:true,cwd:project,conversationId:id(1),rootConversationId:id(1),transcriptPath:file(1)};
+  const stop=(edits={})=>runAgHook(home,home,hooks.Stop[0].command,{...event,...edits});
+  const skip={decision:'stop'};
+  assert.deepEqual(stop(),skip);
+  const task=cmd(1,'start','--auto','private title');
+  assert.equal(task.session,1);
+  const before=read(task.file);
+  const retry=stop();
+  assert.equal(retry.decision,'continue');
+  assert.ok(retry.reason.includes('--ag app:'+id(1)));
+  assert.doesNotMatch(retry.reason,/private title|public request|brain|omit-me|start --auto/);
+  for (const edit of [{continuationActive:true},{executionNum:1},{fullyIdle:false},{terminationReason:'ERROR'},
+    {error:'failure'},{terminationReason:'USER_CANCELED'},{rootConversationId:id(2)},{transcriptPath:''},
+    {cwd:home},{lastUserInput:'different'}]) {
+    assert.deepEqual(stop(edit),skip);
+  }
+  assert.equal(read(task.file),before);
+  flag(1,1);
+  assert.deepEqual(stop(),skip);
+  flag(1,0);
+  const first=cmd(1,...capture,'--rev',task.rev,'--summary','Saved');
+  assert.deepEqual(stop(),skip);
+  const stamp=new Date().toISOString();
+  append(1,2,'another public request',{created_at:stamp});
+  assert.equal(stop().decision,'continue');
+  append(1,3,'/sp-list',{created_at:stamp});
+  assert.deepEqual(stop(),skip);
+  append(1,4,'这条不留档',{created_at:stamp});
+  assert.deepEqual(stop(),skip);
+  append(1,5,'cancelled',{created_at:stamp,status:'CANCELED'});
+  assert.deepEqual(stop(),skip);
+  append(1,6,'uncertain');
+  assert.deepEqual(stop(),skip);
+  append(1,7,'bad time',{created_at:'1'});
+  assert.deepEqual(stop(),skip);
+  append(1,8,'请勿保存进度',{created_at:stamp});
+  assert.deepEqual(stop(),skip);
+  append(1,9,'Show progress for 1',{created_at:stamp});
+  assert.deepEqual(stop(),skip);
+  append(1,10,'Do not keep a record of this chat',{created_at:stamp});
+  assert.deepEqual(stop(),skip);
+  append(1,11,'Show progress for 1 and fix the bug',{created_at:stamp});
+  assert.equal(stop().decision,'continue');
+  assert.equal(cmd(1,...capture).rev,first.rev);
+  assert.equal(db.prepare('SELECT title FROM conversation_summaries').get().title,'Chat 1');
+});
+
+test('Antigravity Stop checks the tail of a saved log and verifies the full log before a reminder',agTest,async t=>{
+  const {lastRequestTime} = await import('../skills/session-progress/scripts/antigravity.mjs');
+  const transcript = path.join(fixture(t),'transcript_full.jsonl');
+  const thread = {id:'test',transcript};
+  const start = Date.now()-10000;
+  const user = index => JSON.stringify({step_index:index,type:'USER_INPUT',source:'USER_EXPLICIT',
+    status:'DONE',content:'read me',created_at:new Date(start).toISOString()})+'\n';
+  const tool = index => JSON.stringify({step_index:index,type:'TOOL',result:'测'.repeat(30000)})+'\n';
+  fs.writeFileSync(transcript,tool(0)+user(1));
+  assert.equal(await lastRequestTime(thread,'read me',start),undefined);
+  assert.equal(await lastRequestTime(thread,'read me',start-1),start);
+  assert.equal(await lastRequestTime(thread,'read me'),start);
+  fs.writeFileSync(transcript,user(0)+tool(1));
+  assert.equal(await lastRequestTime(thread,'read me',start-1),start);
+  fs.writeFileSync(transcript,'bad prefix\n'+tool(1)+user(2));
+  assert.equal(await lastRequestTime(thread,'read me',start),undefined);
+  await assert.rejects(lastRequestTime(thread,'read me',start-1),/不完整/);
+});
+
+test('Antigravity Stop follows up once on a pending fact review even after saving',agTest,t=>{
+  const {home,project,runAs,id,file,cmd,append}=agFixture(t,'app',true);
+  const command=jsonFile(path.join(home,'.gemini/config/hooks.json'))['session-progress'].Stop[0].command;
+  const event={hookEventName:'Stop',executionNum:0,terminationReason:'NO_TOOL_CALL',continuationActive:false,
+    fullyIdle:true,cwd:project,conversationId:id(1),rootConversationId:id(1),transcriptPath:file(1)};
+  const stop=(changes={})=>runAgHook(home,home,command,{...event,...changes});
+  const write=(args,body)=>json(runAs(1,[...capture,...args],{input:JSON.stringify(body)}));
+  const old=write(['--title','Task','--patch'],{summary:'first',add:{scope:'local rule'}});
+  const saved=write(['--rev',old.rev,'--patch'],{summary:'now',resolve:{scope:'removed'}});
+  const prompt=stop();
+  assert.equal(prompt.decision,'continue');
+  assert.match(prompt.reason,/--ag app:.*--review-facts/);
+  assert.doesNotMatch(prompt.reason,/local rule|removed/);
+  assert.deepEqual(stop({executionNum:1}),{decision:'stop'});
+  append(1,2,'/sp-view 1');
+  assert.deepEqual(stop(),{decision:'stop'});
+  const report=cmd(1,...capture,'--review-facts');
+  const result=write(['--finish-review',report.token,'--rev',saved.rev],{restore:['scope']});
+  assert.equal(result.reviewPending,undefined);
+  assert.match(read(result.file),/local rule/);
+});
+
+test('Antigravity CLI status reports only an existing CLI binding and never allocates a number',agTest,t=>{
+  const {home,project,cli,id,cmd,execute,add}=agFixture(t,'cli');
+  const status=edits=>execute(home,[cli,'ag-status'],{input:JSON.stringify({
+    conversation_id:id(1),cwd:project,conversation_title:'ignored',...edits})}).trim();
+  assert.equal(status({}),'');
+  assert.ok(!fs.existsSync(path.join(project,'.scratch/progress')));
+  const first=cmd(1,'start','--auto','测试');
+  assert.equal(status({}),'[1] 测试');
+  assert.equal(status({conversation_id:id(2)}),'');
+  assert.equal(status({cwd:home}),'');
+  assert.equal(status({session_id:id(2)}),'');
+  assert.equal(cmd(1,...capture).rev,first.rev);
+  add(2);
+  cmd(2,'resume','1');
+  assert.equal(status({conversation_id:id(2)}),'[1-1] 测试');
+});
 test('Antigravity and Codex share the counter but bind separately even with the same UUID',agTest,t=>{
   const {cmd,execute,project,cli,id,runAs,add,append}=agFixture(t);
   const fromCodex=json(execute(project,[cli,'start','From Codex'],{thread:id(1)}));
@@ -760,7 +1477,7 @@ test('Antigravity CLI public history is paged, redacted and acknowledged increme
   const {cmd,append,runAs}=agFixture(t,'cli');
   const cap=['capture','current','session'];
   append(1,2,'x'.repeat(8200)+' token=omit-me');
-  const first=cmd(1,...cap,'--history');
+  const first=cmd(1,...cap,'--history','--small-page');
   assert.ok(first.next);
   assert.equal(first.through,undefined);
   const last=cmd(1,...cap,'--history','--next',first.next);
@@ -799,6 +1516,8 @@ test('Antigravity preview uses the -1 metadata row, excludes children and never 
   runAs(5,['start','other'],{error:/工作副本/});
   append(1,2,'confirm');
   runAs(1,['capture','all','sessions'],{error:/第一条/});
+  runAs(1,[...bulk,'--read',preview.rows[0].key],{error:/--confirm/});
+  batch('--confirm',preview.rows[0].key);
   const [row]=batch('--read',preview.rows[0].key);
   assert.ok(row.ticket);
   assert.doesNotMatch(row.excerpt,/omit-me/);
@@ -812,12 +1531,74 @@ test('Antigravity preview uses the -1 metadata row, excludes children and never 
   assert.equal(db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id=?').get(id(2)).title,'Chat 2');
 });
 
+test('Antigravity keeps local previews local and skips a renamed candidate before capture',agTest,t=>{
+  const {batch,add,id,db,runAs,apply,cmd}=agFixture(t);
+  add(2);add(3);add(4);
+  const local=batch();
+  assert.equal(local.localOnly,true);
+  runAs(1,[...bulk,'--read',local.rows[0].key,'--sync-titles'],{error:/预览/});
+  runAs(1,[...bulk,'--retry-title',local.rows[0].key],{error:/预览/});
+  runAs(1,[...bulk,'--retry-title','unknown','--read','unknown'],{error:/单独/});
+  runAs(1,[...bulk,...Array(6).fill(['--retry-title','unknown']).flat()],{error:/最多/});
+  const flags=['--sync-titles'];
+  const {rows}=batch(...flags);
+  batch(...flags,'--confirm','all');
+  const page=batch(...flags,...rows.flatMap(x=>['--read',x.key]));
+  const input=n=>({ticket:page.find(x=>x.title==='Chat '+n).ticket,summary:'Local'});
+  db.prepare('UPDATE conversation_summaries SET title=? WHERE conversation_id=?').run('New title',id(2));
+  const [stale,pending]=apply([input(2),input(3)],...flags);
+  assert.equal(stale.status,'skipped');
+  assert.equal(cmd(2,...capture).session,null);
+  assert.equal(pending.status,'title-pending');
+  assert.equal(cmd(3,...capture).session,pending.task);
+  runAs(1,[...bulk,'--apply','--stdin'],{input:JSON.stringify([input(4)]),error:/标题同步/});
+  assert.equal(cmd(4,...capture).session,null);
+  assert.equal(batch('--retry-title',rows.find(x=>x.title==='Chat 4').key)[0].status,'skipped');
+});
+
+test('Antigravity freezes pages and resumes just the confirmed subset after interruption',agTest,t=>{
+  const {batch,runAs,id,db,append,cmd,add,apply}=agFixture(t);
+  for(let n=2;n<=22;n++){add(n);}
+  const first=batch('--sync-titles');
+  const [busy,second,omitted]=first.rows;
+  const number=row=>Number(row.title.split(' ')[1]);
+  db.prepare('UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?').run(id(number(busy)));
+  runAs(1,[...bulk,'--confirm','all'],{error:/预览/});
+  const last=batch('--sync-titles','--offset','20');
+  assert.equal(last.rows.length,1);
+  assert.equal(new Set([...first.rows,...last.rows].map(x=>x.key)).size,21);
+  const tail=last.rows[0];
+  append(1,2,'only these three, local only');
+  const keys=[busy,second,tail].flatMap(x=>['--confirm',x.key]);
+  const plan=batch(...keys);
+  assert.equal(plan.total,3);
+  assert.equal(plan.syncTitles,false);
+  assert.equal(batch('--read',omitted.key)[0].status,'skipped');
+  runAs(1,[...bulk,'--confirm','all'],{error:/确认/});
+  runAs(1,[...bulk,'--read',second.key,'--sync-titles'],{error:/改名/});
+  const [changed,item]=batch('--read',busy.key,'--read',second.key);
+  assert.equal(changed.status,'skipped');
+  const [saved]=apply([{ticket:item.ticket,summary:'one'}]);
+  assert.equal(saved.localOnly,true);
+  append(1,3,'continue');
+  const status=batch('--status');
+  assert.deepEqual([status.total,status.saved,status.skipped,status.remaining],[3,1,1,1]);
+  assert.deepEqual(status.next.map(x=>x.key),[tail.key]);
+  assert.equal(cmd(1,...capture).batch,true);
+  const [remaining]=batch('--read',tail.key);
+  assert.equal(apply([{ticket:remaining.ticket,summary:'two'}])[0].status,'saved');
+  assert.equal(batch('--status').remaining,0);
+  assert.equal(cmd(1,'list').length,2);
+  assert.equal(cmd(number(omitted),...capture).session,null);
+});
+
 test('Antigravity can include archived chats explicitly and skips a changed preview',agTest,t=>{
   const {add,batch,flag,apply,append,db,id}=agFixture(t);
   add(2,{archived:1});add(3);add(4);add(5);
   const option='--include-archived';
   const plan=batch(option);
   assert.equal(plan.rows.length,4);
+  batch(option,'--confirm','all');
   const read=batch(option,...plan.rows.flatMap(x=>['--read',x.key]));
   assert.ok(read.every(x=>x.ticket));
   flag(3,1);
@@ -827,6 +1608,37 @@ test('Antigravity can include archived chats explicitly and skips a changed prev
   const result=apply(rows,option);
   assert.equal(result.filter(x=>x.status==='saved').length,1);
   assert.equal(result.filter(x=>x.status==='skipped').length,3);
+});
+
+test('Antigravity checks only bound IDs together and verifies moves with a fresh read',agTest,t=>{
+  const {project,cli,execute,add,cmd,db,id,flag} = agFixture(t);
+  for (const n of [2,3,4,5]) {
+    add(n);
+    cmd(n,'start','Local '+n);
+  }
+  add(6);
+  const script = [
+    "const sqlite = process.getBuiltinModule('node:sqlite');",
+    "let opens = 0;",
+    "sqlite.DatabaseSync = class extends sqlite.DatabaseSync {",
+    "  constructor(...args) {super(...args); opens++;}",
+    "};",
+    "await import(process.argv[1]);",
+    "console.log(opens);"
+  ].join('\n');
+  const sync = () => {
+    const [changes,opens] = execute(project,['--input-type=module','-e',script,pathToFileURL(cli).href,'sync-sessions']).trim().split('\n');
+    return [JSON.parse(changes),Number(opens)];
+  };
+  assert.deepEqual(sync(),[[],1]);
+  flag(2,1);
+  flag(3,1);
+  db.prepare('INSERT INTO conversations_fts VALUES (?,-1,1)').run(id(3));
+  flag(4,1);
+  db.prepare('INSERT INTO conversation_summaries SELECT * FROM conversation_summaries WHERE conversation_id=?').run(id(4));
+  db.prepare('DELETE FROM conversation_summaries WHERE conversation_id=?').run(id(5));
+  assert.deepEqual(sync(),[[{task:1,from:'active',to:'archive'}],2]);
+  assert.deepEqual(sync(),[[],1]);
 });
 
 test('Antigravity archive and restore use positive evidence only; a missing row never recycles',agTest,t=>{
@@ -1503,6 +2315,301 @@ function openThread(dir, thread, ...args) {
 
 const capture = ['capture', 'current', 'session'];
 
+// Desktop tools are invoked by the host. Fail the test if Node even loads the stdio adapter.
+function desktopFixture(t) {
+  const {home, project, cli, execute, setup} = userFixture(t);
+  setup('--global', '--no-compact-hook');
+  const sentinel = path.join(project, 'app-server-loaded');
+  fs.writeFileSync(path.join(path.dirname(cli), 'codex.mjs'),
+    "import {writeFileSync} from 'node:fs'; writeFileSync('app-server-loaded',''); throw Error('blocked');");
+  t.after(() => assert.equal(fs.existsSync(sentinel), false));
+  const since = jsonFile(path.join(home, '.agents/session-progress/install.json')).autoSince;
+  const uuid = ms => {
+    const hex = ms.toString(16).padStart(12, '0');
+    return hex.slice(0,8) + '-' + hex.slice(8) + '-7000-8000-000000000001';
+  };
+  const thread = {id:uuid(since), kind:'codex', hostId:'local', cwd:project, status:{type:'active'},
+    createdAt:Math.floor(since/1000), title:'Initial'};
+  const turn = {id:uuid(since+1), status:'inProgress', completedAt:null};
+  const page = {hasMore:false, nextCursor:null};
+  const snapshot = {thread, page, turns:[turn]};
+  const invoke = (args, {data = snapshot, id = data.thread?.id, error} = {}) =>
+    execute(project, [cli,'--codex-app',...args], {thread:id, input:JSON.stringify(data), error});
+  const local = (args, options) => execute(project, [cli, ...args], {thread:thread.id, ...options});
+  return {thread, turn, page, snapshot, invoke, local, project, uuid, since, sentinel};
+}
+
+test('long checkpoints invite fact review and keep superseded facts with the reason in history',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const add=Object.fromEntries(Array.from({length:25},(_,n)=>['version-'+n,'evidence '+n]));
+  const patch=(args,change)=>json(run(dir,[entry,...capture,...args,'--patch'],{thread:'owner',input:JSON.stringify(change)}));
+  const saved=patch(['--title','Long work'],{summary:'Current',add});
+  const before=read(saved.file);
+  assert.equal(openThread(dir,'owner',...capture).reviewFacts,true);
+  assert.equal(read(saved.file),before);
+  const resolved=Object.fromEntries(Object.keys(add).slice(0,24).map(k=>[k,'Replaced by version 24']));
+  const after=patch(['--rev',saved.rev],{summary:'Latest',resolve:resolved});
+  assert.equal(after.reviewFacts,undefined);
+  assert.equal(after.reviewPending,true);
+  assert.match(read(after.file),/evidence 24/);
+  assert.doesNotMatch(read(after.file),/evidence 23/);
+  const history=path.join(path.dirname(after.file),'history');
+  const archived=read(path.join(history,fs.readdirSync(history)[0]));
+  assert.ok(archived.includes(before)&&archived.includes('Replaced by version 24'));
+});
+
+test('fact review compares changed keys, restores omissions and preserves new decisions',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const old=json(patchTurn(dir,null,{summary:'Original scope',add:{
+    access:'Read only\nNo publishing',evidence:'Test only, no real client',obsolete:'Retired',keep:'Do not delete',
+  }}));
+  const original=read(old.file);
+  const result=json(patchTurn(dir,old.rev,{summary:'New status',add:{next:'Follow up'},
+    replace:{evidence:{text:'Tested',reason:'shorten'}},resolve:{access:'grouped',obsolete:'replaced'}}));
+  assert.equal(result.reviewPending,true);
+  assert.equal(result.reviewFacts,undefined);
+  const pending=read(result.file);
+  const review=openThread(dir,'root',...capture,'--review-facts');
+  assert.equal(review.rev,result.rev);
+  assert.equal(review.previousRev,old.rev);
+  assert.equal(review.previousSummary,'Original scope');
+  assert.equal(review.summary,'New status');
+  assert.equal(review.unchanged,1);
+  assert.deepEqual(review.added,{next:'Follow up'});
+  assert.deepEqual(review.changed.evidence,{before:'Test only, no real client',after:'Tested'});
+  assert.deepEqual(review.changed.access,{before:'Read only\nNo publishing',after:null});
+  assert.match(review.reasons,/grouped/);
+  assert.ok(read(review.historyFile).startsWith(original));
+  const finish=(answer,options={})=>run(dir,[entry,...capture,'--rev',result.rev,'--finish-review',review.token],
+    {thread:'root',input:JSON.stringify(answer),...options});
+  for(const answer of [{accept:['obsolete']},{accept:['access','evidence','obsolete'],restore:['access']},
+    {accept:['access','obsolete','keep','evidence']},{restore:['access','evidence','obsolete']},{accept:'all'}]){
+    finish(answer,{error:/复核|记录|数组/});
+    assert.equal(read(result.file),pending);
+  }
+  const done=json(finish({accept:['obsolete'],restore:['access'],repair:{evidence:'Tested on mock only, no real client'}}));
+  assert.equal(done.reviewPending,undefined);
+  assert.notEqual(done.rev,result.rev);
+  assert.equal(done.session,result.session);
+  const current=read(done.file);
+  assert.match(current,/Read only\n  No publishing/);
+  assert.match(current,/Tested on mock only, no real client/);
+  assert.match(current,/Follow up/);
+  assert.match(current,/Do not delete/);
+  assert.match(current,/New status/);
+  assert.doesNotMatch(current,/Retired|session-progress:review/);
+  assert.ok(read(review.historyFile).startsWith(original));
+  const folder=path.dirname(review.historyFile);
+  assert.ok(fs.readdirSync(folder).some(f=>read(path.join(folder,f)).startsWith(pending)));
+  finish({accept:['access','obsolete','evidence']},{error:/更新|复核/});
+});
+
+test('fact review can repair a newly consolidated conclusion without restoring obsolete records',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const old=json(patchTurn(dir,null,{summary:'before',add:{a:'old version',b:'mock only',rule:'keep'}}));
+  const next=json(patchTurn(dir,old.rev,{summary:'after',add:{latest:'verified'},resolve:{a:'obsolete',b:'merged'}}));
+  const report=openThread(dir,'root',...capture,'--review-facts');
+  const args=[entry,...capture,'--finish-review',report.token,'--rev',next.rev];
+  const finish=(repair,options={})=>run(dir,args,{thread:'root',input:JSON.stringify({accept:['a','b'],repair}),...options});
+  finish({rule:'changed'},{error:/复核/});
+  finish({unrelated:'extra'},{error:/复核/});
+  const result=json(finish({latest:'verified with mocks only'}));
+  assert.equal(result.reviewPending,undefined);
+  assert.match(read(result.file),/verified with mocks only/);
+  assert.match(read(result.file),/keep/);
+  assert.doesNotMatch(read(result.file),/old version/);
+});
+
+test('fact review stays pending across interruption, protects a newer revision and rejects altered history',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const first=json(patchTurn(dir,null,{summary:'Start',add:{scope:'Local only',todo:'Review me'}}));
+  const second=json(patchTurn(dir,first.rev,{summary:'Ready',resolve:{scope:'closed by mistake'}}));
+  const prior=openThread(dir,'root',...capture,'--review-facts');
+  const current=openThread(dir,'root',...capture,'--rev',second.rev,'--unchanged');
+  assert.equal(current.reviewPending,true);
+  const resumed=openThread(dir,'child','resume','1');
+  assert.equal(resumed.reviewPending,true);
+  const fresh=openThread(dir,'child',...capture,'--review-facts');
+  const execute=(args,extra={})=>run(dir,[entry,...capture,...args],{thread:'child',...extra});
+  const input=JSON.stringify({restore:['scope']});
+  execute(['--finish-review',prior.token,'--rev',second.rev],{input,error:/更新|凭据/});
+  execute(['--finish-review',prior.token,'--rev',resumed.rev],{input,error:/凭据/});
+  const before=read(resumed.file);
+  execute(['--patch','--rev',resumed.rev],{input:JSON.stringify({summary:'More',resolve:{todo:'done'}}),error:/复核/});
+  assert.equal(read(resumed.file),before);
+  const history=read(fresh.historyFile);
+  fs.writeFileSync(resumed.file,before.replace('Review me','Manually changed'));
+  execute(['--review-facts'],{error:/已变化/});
+  fs.writeFileSync(resumed.file,before);
+  fs.renameSync(fresh.historyFile,fresh.historyFile+'.missing');
+  execute(['--review-facts'],{error:/历史快照缺失/});
+  fs.renameSync(fresh.historyFile+'.missing',fresh.historyFile);
+  fs.appendFileSync(fresh.historyFile,'changed');
+  execute(['--finish-review',fresh.token,'--rev',resumed.rev],{input,error:/历史/});
+  assert.equal(read(resumed.file),before);
+  fs.writeFileSync(fresh.historyFile,history);
+  const done=json(execute(['--finish-review',fresh.token,'--rev',resumed.rev],{input}));
+  assert.equal(done.session,'1-1');
+  assert.equal(done.reviewPending,undefined);
+  assert.match(read(done.file),/Local only/);
+  assert.equal(openThread(dir,'root',...capture).rev,done.rev);
+});
+
+test('Codex Stop requests the pending review once and a completed review does not move a history cursor',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const original=json(patchTurn(dir,null,{summary:'first',add:{scope:'local rule'}}));
+  const saved=json(patchTurn(dir,original.rev,{summary:'now',resolve:{scope:'removed'}}));
+  const hex=(Date.now()-2000).toString(16).padStart(12,'0');
+  const event={hook_event_name:'Stop',session_id:'root',cwd:dir,stop_hook_active:false,
+    turn_id:hex.slice(0,8)+'-'+hex.slice(8)+'-7000-8000-000000000001'};
+  const stop=(changes={})=>json(run(dir,[entry,'save-hook'],{thread:'root',input:JSON.stringify({...event,...changes})}));
+  const prompt=stop();
+  assert.equal(prompt.decision,'block');
+  assert.match(prompt.reason,/--review-facts/);
+  assert.doesNotMatch(prompt.reason,/local rule|removed/);
+  assert.deepEqual(stop({stop_hook_active:true}),{});
+  assert.deepEqual(stop({permission_mode:'plan'}),{});
+  const hint=json(run(dir,[entry,'compact-hook'],{thread:'root',input:JSON.stringify({
+    ...event,hook_event_name:'SessionStart',source:'compact'})}));
+  assert.match(hint.hookSpecificOutput.additionalContext,/--review-facts/);
+  const updated=json(patchTurn(dir,saved.rev,{summary:'New work',add:{other:'Preserve this'}}));
+  assert.equal(updated.reviewPending,true);
+  const report=openThread(dir,'root',...capture,'--review-facts');
+  assert.equal(report.previousRev,original.rev);
+  const record=path.join(dir,'.scratch/progress/.sessions/1.json');
+  const index=read(record);
+  const result=json(run(dir,[entry,...capture,'--finish-review',report.token,'--rev',updated.rev],
+    {thread:'root',input:JSON.stringify({restore:['scope']})}));
+  assert.equal(result.reviewPending,undefined);
+  assert.deepEqual(stop(),{});
+  assert.equal(read(record),index);
+  assert.match(read(result.file),/Preserve this/);
+  assert.match(read(result.file),/New work/);
+});
+
+test('desktop review preserves the last verified turn and does not accept history or title commands',t=>{
+  const {thread,turn,local,project}=desktopFixture(t);
+  const input=change=>({input:JSON.stringify(change)});
+  const one=json(local([...capture,'--title','Facts','--patch'],input({summary:'Initial',add:{rule:'before'}})));
+  const appTurn=thread.id+'/'+turn.id;
+  const two=json(local([...capture,'--rev',one.rev,'--patch','--app-turn',appTurn],
+    input({summary:'Latest',replace:{rule:{text:'after',reason:'User correction'}}})));
+  assert.equal(two.reviewPending,true);
+  const review=json(local([...capture,'--review-facts']));
+  assert.equal(review.changed.rule.after,'after');
+  const index=path.join(project,'.scratch/progress/.sessions/1.json');
+  const before=read(index);
+  const args=[...capture,'--finish-review',review.token,'--rev',review.rev];
+  const decision=input({accept:['rule'],summary:'Latest with validation limits'});
+  for(const flags of [['--app-turn',appTurn],['--sync-title'],['--unchanged'],['--history'],['--review-facts']]){
+    local([...args,...flags],{...decision,error:/复核/});
+  }
+  const done=json(local(args,decision));
+  assert.equal(done.appTurn,turn.id);
+  assert.equal(done.reviewPending,undefined);
+  assert.equal(read(index),before);
+  assert.match(read(done.file),/Latest with validation limits/);
+  assert.match(read(done.file),/after/);
+  assert.doesNotMatch(read(done.file),/before/);
+});
+
+test('desktop tools enroll a fresh Codex thread, confirm its title and save independently of app-server', t => {
+  const {thread, turn, invoke, local, project, uuid, since, sentinel} = desktopFixture(t);
+  const start = ['start','--auto','导出检查'];
+  const first = json(invoke(start));
+  assert.equal(first.session, 1);
+  assert.equal(first.title, '[1] 导出检查');
+  assert.equal(first.titlePending, true);
+  assert.equal(json(invoke(start)).session, 1);
+  const record = path.join(project,'.scratch/progress/.sessions/1.json');
+  const sync = [...capture, '--rev',first.rev,'--sync-title'];
+  assert.equal(json(invoke(sync)).titlePending,true);
+  assert.ok(!jsonFile(record).numbered);
+  thread.title = first.title;
+  assert.equal(json(invoke(sync)).titlePending,false);
+  assert.equal(jsonFile(record).numbered,true);
+  const save = [...capture,'--rev',first.rev,'--patch','--app-turn',thread.id+'/'+turn.id];
+  const input = JSON.stringify({summary:'核对过公开记录'});
+  const saved = json(local(save,{input}));
+  assert.equal(json(local(capture)).appTurn,turn.id);
+  assert.ok(read(saved.file).includes('核对过公开记录'));
+  assert.equal(jsonFile(record).history,undefined);
+  local(save,{input,error:/更新/});
+  const earlier = jsonFile(record);
+  local([...capture,'--rev',saved.rev,'--unchanged','--app-turn',uuid(since+2)+'/'+turn.id],{error:/会话/});
+  assert.deepEqual(jsonFile(record),earlier);
+  thread.id = uuid(since+2);
+  thread.title = 'continuation';
+  const resumed = json(invoke(['resume','1']));
+  assert.equal(resumed.title,'[1-1] 导出检查');
+  assert.equal(resumed.titlePending,true);
+  assert.equal(resumed.appTurn,undefined);
+  thread.title = resumed.title;
+  const rename = [...capture,'--rev',resumed.rev,'--rename','新任务名'];
+  const pending = json(invoke(rename));
+  assert.equal(pending.title,'[1-1] 新任务名');
+  assert.equal(pending.titlePending,true);
+  assert.match(read(saved.file),/^# 导出检查/);
+  thread.title = pending.title;
+  assert.equal(json(invoke(rename)).titlePending,false);
+  assert.match(read(saved.file),/^# 新任务名/);
+  assert.equal(fs.existsSync(sentinel),false);
+});
+
+test('desktop verification rejects unverifiable, old, nested and foreign threads before writing', t => {
+  const {thread,turn,snapshot,invoke,project,uuid,since} = desktopFixture(t);
+  const start = ['start','--auto','Test'];
+  for (const changes of [
+    {page:null},{page:{hasMore:true}},{page:{hasMore:false,nextCursor:'more'}},
+    {turns:[]},{turns:[turn,turn]},{turns:[{...turn,status:'completed'}]},
+    {turns:[{...turn,completedAt:123}]},{turns:[{status:'inProgress'}]},
+    {thread:{...thread,id:uuid(since-1)}},{thread:{...thread,createdAt:thread.createdAt-1}},
+  ]) {
+    assert.equal(json(invoke(start,{data:{...snapshot,...changes}})).session,null);
+  }
+  for (const changes of [
+    {id:uuid(since+1)},{kind:'chatgpt'},{hostId:'remote'}, {cwd:tmpdir()}, {ephemeral:true},
+    {parentThreadId:'parent'}, {source:{subAgent:{}}}, {status:{type:'idle'}},
+  ]) {
+    invoke(start,{id:thread.id,data:{...snapshot,thread:{...thread,...changes}},error:/会话/});
+  }
+  invoke(start,{id:'',error:/会话/});
+  invoke([...capture,'--history'],{error:/客户端|桌面/});
+  assert.ok(!fs.existsSync(path.join(project,'.scratch/progress')));
+});
+
+test('desktop title readback preserves user changes, rejects conflicts, and never advances the server cursor', t => {
+  const {thread,turn,invoke,local,project} = desktopFixture(t);
+  const saved = json(local([...capture,'--title','Initial','--summary','Keep this']));
+  const record = path.join(project,'.scratch/progress/.sessions/1.json');
+  const history = {turnId:'existing',itemId:'old',hash:'retained'};
+  fs.writeFileSync(record,JSON.stringify({...jsonFile(record),history}));
+  const sync = [...capture,'--rev',saved.rev,'--sync-title'];
+  thread.title='[2] Conflict';
+  invoke(sync,{error:/编号/});
+  thread.title='[1] Initial';
+  assert.equal(json(invoke(sync)).titlePending,false);
+  thread.title='Edited';
+  assert.equal(json(invoke(sync)).title,'[1] Edited');
+  assert.match(read(saved.file),/^# Initial/);
+  thread.title='[1] Edited';
+  const confirmed=json(invoke(sync));
+  assert.equal(confirmed.titlePending,false);
+  assert.match(read(saved.file),/^# Edited/);
+  invoke(sync,{error:/更新/});
+  const cmd=[...capture,'--rev',confirmed.rev,'--unchanged','--app-turn',thread.id+'/'+turn.id];
+  local([...cmd,'--through','stale'],{error:/app-turn/});
+  const result=json(local(cmd));
+  assert.equal(result.appTurn,turn.id);
+  assert.deepEqual(jsonFile(record).history,history);
+  assert.match(read(saved.file),/Keep this/);
+});
+
 function patchTurn(dir, rev, change, options = {}) {
   const args = [entry, ...capture, '--patch', ...(rev ? ['--rev', rev] : ['--title', 'Test'])];
   return run(dir, args, { thread: 'root', input: JSON.stringify(change), ...options });
@@ -1637,6 +2744,21 @@ test('capture current session writes a real checkpoint before numbering the exis
   assert.match(read(meta.file), /已检查分页/);
   assert.equal(openThread(dir, 'new', 'resume', 1).session, '1-1');
   assert.equal(openThread(dir, 'another', 'start', '其他任务').task, 2);
+});
+
+test('resume synchronizes the new Codex sidebar title with the continuation number', t => {
+  const dir = fixture(t);
+  install(dir);
+  const titles = localThreads(dir, { root: 'Original', continuation: '自动生成标题' });
+  const rootTask = json(run(dir, [entry, ...capture, '--title', 'Original', '--summary', 'Initial', '--sync-title'], {
+    thread: 'root',
+  }));
+  assert.equal(rootTask.title, '[1] Original');
+
+  const resumed = openThread(dir, 'continuation', 'resume', 1);
+  assert.equal(resumed.session, '1-1');
+  assert.equal(resumed.title, '[1-1] Original');
+  assert.equal(titles().continuation, '[1-1] Original');
 });
 
 test('capture current session preserves a continuation and never infers identity from a title', t => {
@@ -2105,6 +3227,8 @@ test('after compaction only the bound session receives a read reminder, without 
   const sub = openThread(dir,'new','resume',1);
   const result = reminder('new');
   assert.equal(result.hookSpecificOutput.hookEventName,'SessionStart');
+  assert.equal(result.systemMessage,undefined);
+  assert.match(result.hookSpecificOutput.additionalContext,/Do not announce routine recovery/);
   assert.match(result.hookSpecificOutput.additionalContext,/capture current session/);
   assert.match(result.hookSpecificOutput.additionalContext,/1-1/);
   assert.doesNotMatch(JSON.stringify(result),/private content/);
@@ -2167,7 +3291,7 @@ test('the registered compact command runs from a nested cwd mid-turn and leaves 
   assert.ok(current.includes(body));
 });
 
-test('Codex warns before compaction and requests at most one save retry on a verified missed turn', t => {
+test('Codex stays silent before compaction and retries a missed save only at Stop', t => {
   const dir = fixture(t);
   install(dir);
   const id = 'chat';
@@ -2183,10 +3307,8 @@ test('Codex warns before compaction and requests at most one save retry on a ver
   const created = openThread(dir,id,'start','Title');
   const original = read(created.file);
   const pre = {hook_event_name:'PreCompact',trigger:'auto'};
-  const warning = check(pre);
-  assert.match(warning.systemMessage,/本轮尚未保存/);
-  assert.deepEqual(check({...pre,trigger:'manual'}),warning);
-  assert.deepEqual(Object.keys(warning),['systemMessage']);
+  assert.deepEqual(check(pre),{});
+  assert.deepEqual(check({...pre,trigger:'manual'}),{});
   const retry = check();
   assert.equal(retry.decision,'block');
   assert.match(retry.reason,/read-only/);
@@ -2210,6 +3332,45 @@ test('Codex warns before compaction and requests at most one save retry on a ver
   fs.writeFileSync(adapter,'[]');
   assert.deepEqual(check(),{});
   assert.ok(!fs.existsSync(path.join(dir,'reads.txt')));
+});
+
+test('Codex Stop skips verified read-only turns without changing progress or silencing normal work',t=>{
+  const {home,project,execute}=userFixture(t);
+  install(project);
+  const thread='01234567-0000-7000-8000-000000000901';
+  const saved=json(execute(project,[entry,...capture,'--title','Track','--summary','Original'],{thread}));
+  const before=read(saved.file);
+  const folder=path.join(home,'.codex/sessions/2026/12/21');
+  fs.mkdirSync(folder,{recursive:true});
+  const file=path.join(folder,'rollout-2026-12-21T01-02-03-'+thread+'.jsonl');
+  const hex=Date.now().toString(16).padStart(12,'0');
+  const turn=hex.slice(0,8)+'-'+hex.slice(8)+'-7000-8000-000000000002';
+  const event={hook_event_name:'Stop',session_id:thread,cwd:project,turn_id:turn,
+    stop_hook_active:false,transcript_path:file};
+  const check=extra=>json(execute(project,[entry,'save-hook'],{thread,input:JSON.stringify({...event,...extra})}));
+  const start={type:'event_msg',payload:{type:'task_started',turn_id:turn}};
+  const user=text=>({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}});
+  const log=(...lines)=>fs.writeFileSync(file,lines.map(x=>JSON.stringify(x)+'\n').join(''));
+  for(const prompt of ['$sp-view 1','[$sp-list](file:///skills/sp-list/SKILL.md)','查看进度 1','本次不留档',
+      'Show progress for 1','Show progress for 1-2.','Do not keep a record of this chat']){
+    log(start,user(prompt),{type:'response_item',payload:{type:'message',role:'assistant',content:[]}});
+    assert.deepEqual(check(),{});
+  }
+  log(start,{type:'event_msg',payload:{type:'user_message',message:'/sp-list'}});
+  assert.deepEqual(check(),{});
+  const index=path.join(project,'.scratch/progress/.sessions');
+  assert.ok(!fs.readdirSync(index).some(name=>name.startsWith('observer-')));
+  // Disable the background lifecycle worker for the unrelated normal-turn checks.
+  const config=path.join(project,'.agents/session-progress.json');
+  fs.renameSync(config,config+'.fixture');
+  assert.equal(check({transcript_path:path.join(folder,'wrong.jsonl')}).decision,'block');
+  for(const prompt of ['只读代码，记录结论','解释 $sp-view 的用法','修改代码','Show progress for 1 and fix the bug']){
+    log(user('/sp-list'),start,user(prompt));
+    assert.equal(check().decision,'block');
+  }
+  log({...start,payload:{...start.payload,turn_id:'other'}},user('/sp-view'));
+  assert.equal(check().decision,'block');
+  assert.equal(read(saved.file),before);
 });
 
 test('native Codex turn timestamps catch missed saves within one second without opening an app server', t => {
@@ -2240,6 +3401,51 @@ function batchApply(dir, items, ...extra) {
     thread: 'controller', input: JSON.stringify(items),
   }));
 }
+
+test('bulk preview cannot read, inspect details or apply before confirmation', t => {
+  const dir = fixture(t);
+  install(dir);
+  batchFixture(dir, [{ id:'chat', name:'Subject', messages:['private'] }]);
+  const { rows:[{key}] } = json(progress(dir, ...bulk));
+  for (const args of [['--read',key], ['--read',key,'--detail','ref','--part','input'], ['--apply','--stdin']]) {
+    run(dir, [entry,...bulk,...args], {thread:'controller', input:JSON.stringify([{ticket:key+'.fake'}]), error:/--confirm/});
+  }
+  assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
+  assert.ok(!fs.existsSync(path.join(dir, '.scratch/progress')));
+  assert.equal(json(progress(dir,...bulk,'--status')).phase, 'preview');
+  progress(dir,...bulk,'--confirm',key);
+  const [item] = batchRead(dir, [{key}]);
+  assert.equal(batchApply(dir,[{ticket:item.ticket,summary:'saved'}])[0].status, 'saved');
+  assert.equal(json(progress(dir,...bulk,'--status')).saved, 1);
+});
+
+test('legacy previews require explicit keys when the full selection is unknown', t => {
+  const dir = fixture(t);
+  install(dir);
+  batchFixture(dir,[{id:'main',name:'Subject',messages:['content']}]);
+  const {rows:[{key}]} = json(progress(dir,...bulk));
+  const folder = path.join(dir,'.scratch/session-progress-batches');
+  const file = path.join(folder,fs.readdirSync(folder).find(name=>name.endsWith('.json')));
+  const {opening} = jsonFile(file);
+  const legacyRoot = process.platform === 'win32' ? dir[0].toLowerCase()+dir.slice(1) : dir;
+  const hash = text => createHash('sha256').update(text).digest('hex').slice(0,20);
+  const legacyKey = hash(JSON.stringify([legacyRoot,'main',null,false]));
+  assert.notEqual(legacyKey,key);
+  fs.writeFileSync(file,JSON.stringify({opening,keys:[legacyKey]}));
+  const original = path.join(folder,hash(legacyRoot+'\0controller')+'.json');
+  if (file !== original) {
+    fs.renameSync(file,original);
+  }
+  run(dir,[entry,...bulk,'--confirm','all'],{thread:'controller',error:/旧版/});
+  run(dir,[entry,...bulk,'--read',legacyKey],{thread:'controller',error:/--confirm/});
+  progress(dir,...bulk,'--confirm',legacyKey);
+  const [row] = batchRead(dir,[{key:legacyKey}]);
+  assert.ok(row.ticket);
+  assert.equal(batchApply(dir,[{ticket:row.ticket,summary:'done'}])[0].status,'saved');
+  assert.equal(json(progress(dir,...bulk,'--status')).saved,1);
+  assert.equal(jsonFile(original).results[legacyKey].status,'saved');
+  assert.equal(fs.readdirSync(folder).filter(name=>name.endsWith('.json')).length,1);
+});
 
 test('capture all sessions requires a new unbound caller, including when an older chat has no number', t => {
   const dir = fixture(t);
@@ -2276,6 +3482,7 @@ test('the initiating chat stays outside capture and later turns can only finish 
   const next = openThread(dir, 'next-controller', ...bulk);
   assert.ok(!next.rows.some(row => row.title==='Batch request'));
   const later = next.rows.find(row=>row.title==='Not approved');
+  progress(dir, ...bulk, '--confirm', 'all');
   assert.equal(batchRead(dir, [later])[0].status, 'skipped');
   const [item] = batchRead(dir, plan.rows);
   assert.equal(batchApply(dir, [{ticket:item.ticket,summary:'Done'}])[0].task, 1);
@@ -2305,12 +3512,13 @@ test('capture all sessions previews only local primary chats and preserves disti
   assert.equal(plan.sessions, 2);
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
   assert.ok(!fs.existsSync(path.join(dir, '.scratch/progress')));
+  progress(dir, ...bulk, '--confirm', 'all');
   const items = batchRead(dir, plan.rows);
   assert.match(items[0].excerpt, /first/);
   assert.match(items[1].excerpt, /second/);
   const results = batchApply(dir, items.map(({ ticket }, i) => ({ ticket, summary: 'result ' + i })));
   assert.deepEqual(results.map(r => r.task), [1,2]);
-  assert.deepEqual(json(progress(dir, ...bulk)).counts, { kept:2 });
+  assert.deepEqual(openThread(dir, 'new-controller', ...bulk).counts, { kept:2 });
   assert.equal(openThread(dir, 'early', 'capture', 'current', 'session').task, 1);
   assert.equal(openThread(dir, 'late', 'capture', 'current', 'session').task, 2);
   assert.equal(openThread(dir, 'controller', 'capture', 'current', 'session').session, null);
@@ -2350,6 +3558,7 @@ test('capture all sessions uses progress binding even if a different chat displa
   const preview = json(progress(dir, ...bulk));
   assert.deepEqual(preview.counts, { kept:1, create:1 });
   assert.equal(preview.rows.length, 1);
+  progress(dir, ...bulk, '--confirm', 'all');
   const [item] = batchRead(dir, preview.rows);
   const [result] = batchApply(dir, [{ticket:item.ticket, summary:'New summary'}]);
   assert.equal(result.task, 2);
@@ -2462,6 +3671,7 @@ test('capture all sessions cannot reuse a ticket after another turn has created 
   install(dir);
   const file = batchFixture(dir, [{id:'busy', name:'Report', messages:['original']}]);
   const preview = json(progress(dir, ...bulk));
+  progress(dir, ...bulk, '--confirm', 'all');
   const [item] = batchRead(dir, preview.rows);
   const saved = openThread(dir, 'busy', ...capture, '--title', 'Same session', '--summary', 'Newer decision');
   const [result] = batchApply(dir, [{ticket:item.ticket, summary:'Invalid overwrite'}]);
@@ -2478,13 +3688,14 @@ test('capture all sessions leaves a saved archive alone even if its title could 
   const file = batchFixture(dir, [{id:'closed', name:'Archive', archived:true, messages:['done']}]);
   const plan = json(progress(dir, ...bulk));
   assert.equal(plan.archived, 1);
+  progress(dir, ...bulk, '--confirm', 'all');
   const [item] = batchRead(dir, plan.rows);
   const result = batchApply(dir, [{ticket:item.ticket, summary:'archived work'}]);
   assert.equal(result[0].status, 'title-pending');
   const prior = json(progress(dir, 'read', 1));
   assert.ok(prior.archived);
   assert.ok(JSON.parse(read(file))[0].archived);
-  assert.deepEqual(json(progress(dir, ...bulk)).rows, []);
+  assert.deepEqual(openThread(dir, 'new-controller', ...bulk).rows, []);
   assert.equal(batchApply(dir, [{ ticket:item.ticket }], '--sync-archived')[0].status, 'skipped');
   const row = JSON.parse(read(file))[0];
   assert.ok(row.archived);
@@ -2500,10 +3711,14 @@ test('capture all sessions stops the batch if restoring the archive cannot be co
     { id:'a', name:'Closed', archived:true, messages:['done'], restoreFailure:true },
     { id:'b', name:'Next', messages:['pending'] },
   ]);
-  const items = batchRead(dir, json(progress(dir, ...bulk)).rows);
+  const plan = json(progress(dir, ...bulk));
+  progress(dir, ...bulk, '--confirm', 'all');
+  const items = batchRead(dir, plan.rows);
   const result = batchApply(dir, items.map(({ticket}) => ({ticket, summary:'safe'})), '--sync-archived');
   assert.equal(result.length, 1);
   assert.equal(result[0].status, 'archive-pending');
+  const paused=json(progress(dir,...bulk,'--status'));
+  assert.deepEqual([paused.archivePending,paused.remaining,paused.next],[1,1,[]]);
   assert.equal(json(progress(dir, 'read', 1)).archived, true);
   assert.equal(openThread(dir, 'b', 'capture', 'current', 'session').session, null);
 });
@@ -2522,12 +3737,13 @@ test('capture all sessions skips stale or empty history and still saves the next
   const plan = json(progress(dir, ...bulk));
   assert.deepEqual(plan.counts, {create:4,busy:1});
   assert.equal(plan.rows.length, 4);
+  progress(dir, ...bulk, '--confirm', 'all');
   const items = batchRead(dir, plan.rows);
   assert.ok(items[1].next);
   assert.equal(items[1].ticket, undefined);
   assert.ok(items[1].excerpt.length <= 8000);
   assert.doesNotMatch(items[1].excerpt, /old-secret/);
-  const mid = json(progress(dir, ...bulk, '--read', items[1].next))[0];
+  const mid = json(progress(dir, ...bulk, '--read', items[1].next, '--small-page'))[0];
   assert.match(mid.excerpt, /keep the middle decision/);
   assert.ok(mid.next);
   assert.equal(mid.ticket, undefined);
@@ -2557,9 +3773,11 @@ test('bulk pagination keeps Unicode intact and rejects a cursor when history cha
   install(dir);
   const rows = [{id:'long',name:'Long',messages:['a'.repeat(7990)+'🧭'+'中'.repeat(12000)]}];
   const file = batchFixture(dir, rows);
-  const [first] = batchRead(dir, json(progress(dir, ...bulk)).rows);
+  const plan = json(progress(dir, ...bulk));
+  progress(dir, ...bulk, '--confirm', 'all');
+  const [first] = batchRead(dir, plan.rows, '--small-page');
   assert.ok(first.next);
-  const take = cursor => json(progress(dir, ...bulk, '--read', cursor))[0];
+  const take = cursor => json(progress(dir, ...bulk, '--read', cursor, '--small-page'))[0];
   const middle = take(first.next);
   const last = take(middle.next);
   assert.equal(first.excerpt + middle.excerpt + last.excerpt, JSON.stringify(['user', rows[0].messages[0]]) + '\n');
@@ -2602,13 +3820,14 @@ test('capture all sessions drops a chat that becomes busy before reading or duri
   const rows = [{id:'chat',name:'Old task',messages:['old user request']}];
   const file = batchFixture(dir, rows);
   const preview = json(progress(dir, ...bulk));
+  progress(dir, ...bulk, '--confirm', 'all');
   rows[0].status = 'active';
   fs.writeFileSync(file, JSON.stringify(rows));
   assert.equal(batchRead(dir, preview.rows)[0].status, 'skipped');
   assert.ok(!fs.existsSync(path.join(dir, 'reads.txt')));
   rows[0].status = 'idle';
   fs.writeFileSync(file, JSON.stringify(rows));
-  const [item] = batchRead(dir, json(progress(dir, ...bulk)).rows);
+  const [item] = batchRead(dir, preview.rows);
   rows[0].busyAfterRead = true;
   fs.writeFileSync(file, JSON.stringify(rows));
   const [result] = batchApply(dir, [{ticket:item.ticket,summary:'should not be written'}]);
@@ -2616,6 +3835,46 @@ test('capture all sessions drops a chat that becomes busy before reading or duri
   assert.equal(JSON.parse(read(file))[0].name, 'Old task');
   assert.equal(json(progress(dir, 'list')).length, 0);
   assert.equal(json(progress(dir, 'start', 'New task')).task, 1);
+});
+
+test('confirmed batch status survives compaction and saves cursors without transcripts',t=>{
+  const dir=fixture(t);
+  install(dir);
+  const file=batchFixture(dir,[
+    {id:'controller',name:'controller'},
+    {id:'a',name:'First',messages:['do not store raw messages','x'.repeat(15000)]},
+    {id:'b',name:'Second',messages:['short']},
+  ]);
+  const preview=json(progress(dir,...bulk));
+  const keys=preview.rows.map(x=>x.key);
+  const rows=jsonFile(file);
+  rows[0].existing=true;
+  fs.writeFileSync(file,JSON.stringify(rows));
+  const status=()=>json(progress(dir,...bulk,'--status'));
+  assert.equal(status().phase,'preview');
+  assert.equal(json(progress(dir,...bulk,'--confirm','all')).total,2);
+  assert.equal(json(progress(dir,...bulk,'--confirm','all')).remaining,2);
+  const [first,second]=batchRead(dir,preview.rows);
+  assert.ok(first.next);
+  assert.equal(batchApply(dir,[{ticket:second.ticket,summary:'done'}])[0].status,'saved');
+  const hint=json(run(dir,[entry,'compact-hook'],{thread:'controller',input:JSON.stringify({
+    hook_event_name:'SessionStart',source:'compact',session_id:'controller',cwd:dir})}));
+  assert.match(hint.hookSpecificOutput.additionalContext,/--status/);
+  const resume=status();
+  assert.equal(resume.saved,1);
+  assert.deepEqual(resume.next.map(x=>x.key),[keys[0]]);
+  assert.equal(resume.next[0].cursor,first.next);
+  const marker=path.join(dir,'.scratch/session-progress-batches');
+  for(const name of fs.readdirSync(marker)){
+    assert.doesNotMatch(read(path.join(marker,name)),/do not store raw messages|x{100}/);
+  }
+  const [last]=json(progress(dir,...bulk,'--read',first.next));
+  assert.ok(last.ticket);
+  assert.equal(batchApply(dir,[{ticket:last.ticket,summary:'done'}])[0].status,'saved');
+  assert.equal(status().remaining,0);
+  assert.equal(status().saved,2);
+  assert.equal(batchApply(dir,[{ticket:last.ticket,summary:'duplicate'}])[0].status,'skipped');
+  assert.equal(status().saved,2);
 });
 
 test('capture all sessions pages metadata and restricts batch size and command syntax', t => {
@@ -2630,6 +3889,7 @@ test('capture all sessions pages metadata and restricts batch size and command s
   run(dir, [entry,'capture','all'], { error: /capture all sessions/ });
   run(dir, [entry,...bulk,'--apply'], { error: /--stdin/ });
   run(dir, [entry,...bulk,...first.rows.slice(0,6).flatMap(r=>['--read', r.key])], { error: /最多/ });
+  run(dir, [entry,...bulk,'--sync-titles'], { thread:'controller', error:/仅用于 Antigravity/ });
   assert.ok(!fs.existsSync(path.join(dir,'.scratch/progress')));
 });
 
@@ -2673,8 +3933,11 @@ test('first capture reviews all public text and records only an acknowledged ite
   refresh();
   const saved = current(...capture,'--title','Title','--summary','Only summary','--through',first.through);
   const index = path.join(dir,'.scratch/progress/.sessions/1.json');
-  assert.equal(jsonFile(index).history.itemId,'h');
-  assert.doesNotMatch(read(index)+read(saved.file),/Investigating|Legacy message|private|same turn correction/);
+  // macOS temp directories live under /private. Check the path independently of the content.
+  const {workspace,...record}=jsonFile(index);
+  assert.equal(workspace,dir);
+  assert.equal(record.history.itemId,'h');
+  assert.doesNotMatch(JSON.stringify(record)+read(saved.file),/Investigating|Legacy message|private|same turn correction/);
   const more = readPage();
   assert.equal(more.rows,1);
   assert.match(more.excerpt,/same turn correction/);
@@ -2692,17 +3955,42 @@ test('first capture reviews all public text and records only an acknowledged ite
   assert.equal(readPage().rows,0);
 });
 
+test('history combines pages without changing the validated window or replaying clipped output', async () => {
+  const {reviewHistory} = await import('../skills/session-progress/scripts/history.mjs');
+  const items = Array.from({length:200}, (_,i) => ({
+    turnId:'t'+i, item:{type:'agentMessage', id:'a'+i, text:'x'.repeat(380)}
+  }));
+  let traversals = 0;
+  const client = { *items() { traversals++; yield* items; } };
+  const page = (options={}) => reviewHistory(client,'chat','session',null,options);
+  const expected = items.map(({item})=>JSON.stringify(['assistant',item.text])+'\n').join('');
+  const first = await page();
+  const middle = await page({next:first.next});
+  const last = await page({next:middle.next});
+  assert.equal(traversals,3);
+  assert.equal(first.excerpt.length,32000);
+  assert.equal(first.excerpt + middle.excerpt + last.excerpt,expected);
+  assert.equal(last.next,null);
+  assert.equal((await page({through:last.through})).position.itemId,'a199');
+  const small = await page({next:first.next,smallPage:true});
+  assert.equal(small.excerpt,middle.excerpt.slice(0,8000));
+  assert.equal((await page({next:small.next})).excerpt,expected.slice(40000,72000));
+  items.at(-1).item.text = 'late edit';
+  await assert.rejects(page({next:first.next}),/变化/);
+  await assert.rejects(page({through:last.through}),/变化/);
+});
+
 test('history freezes an appendable window, protects Unicode and refuses gaps or stale saves', t => {
   const items = [{id:'a',type:'agentMessage',text:'x'.repeat(7985)+'🧭'+'中'.repeat(10500)}];
   const {dir,initial,current,readPage,refresh,fail} = historyFixture(t,items);
   const save = [...capture,'--unchanged','--rev',initial.rev,'--through'];
-  const first = readPage();
+  const first = readPage('--small-page');
   assert.equal(first.through,undefined);
   assert.ok(first.next);
   fail([...save,first.next],/无效/);
   items.push({id:'b',type:'agentMessage',text:'arrived during review'});
   refresh();
-  const middle = readPage('--next',first.next);
+  const middle = readPage('--next',first.next,'--small-page');
   const end = readPage('--next',middle.next);
   assert.ok(end.through);
   assert.equal(first.excerpt+middle.excerpt+end.excerpt,JSON.stringify(['assistant',items[0].text])+'\n');
@@ -2808,6 +4096,7 @@ test('batch capture includes process notes, supports scoped details and seeds th
     {type:'commandExecution',id:'b',command:'run test',aggregatedOutput:'test result'}];
   batchFixture(dir,[{id:'chat',name:'Title',items}]);
   const {rows} = json(progress(dir,...bulk));
+  progress(dir, ...bulk, '--confirm', 'all');
   const [page] = batchRead(dir,rows);
   assert.match(page.excerpt,/progress/);
   assert.doesNotMatch(page.excerpt,/run test|test result/);

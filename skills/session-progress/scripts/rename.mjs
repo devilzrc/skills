@@ -66,6 +66,23 @@ function saveTitle(ctx, task, title, promote, numbered) {
   }
 }
 
+// Only an exact match with the client title marks a session as numbered.
+export function observedTitle(ctx, task, observed, requested) {
+  const { info } = task;
+  const old = observed === null ? '' : observed;
+  check(typeof old === 'string', '未读取到当前会话标题。');
+  const prefix = old.trim().match(numberPrefix);
+  check(!prefix || prefix[1] === String(info.id), '侧栏编号与当前会话不一致，请先核对。');
+  const current = (prefix || info.numbered) ? old : info.title;
+  const title = titleBody(requested ?? (current || info.title), info.id);
+  const target = '[' + info.id + '] ' + title;
+  if (old === target) {
+    const promote = requested !== undefined || title !== (info.sessionTitle ?? info.title);
+    saveTitle(ctx, task, title, promote, true);
+  }
+  return { target, pending:old !== target };
+}
+
 export async function syncSessionTitle(ctx, task, client, thread, requested, automatic) {
   const { info } = task;
   const old = thread?.name || '';

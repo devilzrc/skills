@@ -1,7 +1,7 @@
 // Public history is input for review. Only an acknowledged position goes into the session index.
 import { createHash } from 'node:crypto';
 
-const pageSize = 8000;
+const smallPageSize = 8000;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24);
 const tools = new Set(['commandExecution', 'mcpToolCall', 'dynamicToolCall', 'functionCallOutput', 'webSearch', 'fileChange']);
 
@@ -9,6 +9,11 @@ function check(ok, message) {
   if (!ok) {
     throw new Error(message);
   }
+}
+
+export function explicitReadOnlyRequest(text) {
+  return /^show progress for \d+(?:-\d+)?[.?!]?$/i.test(text) ||
+    /^(?:do not|don't) keep a record\b/i.test(text);
 }
 
 export function redact(text) {
@@ -104,6 +109,8 @@ function formatDetail(item, part) {
 // A live thread may grow while the agent reads pages. Bound that read to its original prefix.
 export async function reviewHistory(client, threadId, key, after, options) {
   const { next, through, detail, part, batch } = options;
+  // One scan can return four chunks. Cursors use an absolute offset, independent of the output limit.
+  const pageSize = detail || options.smallPage ? smallPageSize : 4 * smallPageSize;
   const token = next ?? through;
   const mode = options.fromStart ? 'f' : 'i';
   const match = token && /^([if])(\d+)\.(?:(\d+)\.)?([a-f0-9]{24})$/.exec(token);
@@ -153,10 +160,11 @@ export async function reviewHistory(client, threadId, key, after, options) {
       excerpt = text.slice(offset, offset + pageSize);
       break;
     }
-      last = { turnId, itemId: item.id, hash: entry.historyHash ?? hash(row) };
+    last = { turnId, itemId: item.id, hash: entry.historyHash ?? hash(row) };
     digest.update(JSON.stringify(last));
     rows++;
-    if (!through) {
+    // Hash the whole window, but stop formatting once a following character is known to exist.
+    if (!through && length <= offset + pageSize) {
       const line = JSON.stringify(row.map(v => typeof v === 'string' ? redact(v) : v)) + '\n';
       if (length + line.length > offset && excerpt.length < pageSize) {
         const from = Math.max(0, offset - length);

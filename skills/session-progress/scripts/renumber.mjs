@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { connectCodex } from './codex.mjs';
+import { workspaceKey } from './workspace.mjs';
 
 function check(ok, reason) {
   if (!ok) {
@@ -33,7 +34,7 @@ function collect(ctx, deletedThrough) {
       const info = JSON.parse(data);
       check(name === info.id + '.json' && /^[1-9]\d*(-[1-9]\d*)?$/.test(String(info.id)) &&
         Number.isSafeInteger(info.task) && info.task > 0, '会话索引损坏 ' + name);
-      if (info.workspace !== workspace) {
+      if (workspaceKey(info.workspace) !== workspace) {
         reserved.add(info.task);
         reserved.add(Number(String(info.id).split('-')[0]));
         continue;
@@ -108,8 +109,8 @@ function titleFor(name, info, newId) {
 }
 
 async function resolveTitles(ctx, state, client, supplied) {
-  const { workspace, hash } = ctx;
-  const key = id => 'thread-' + hash(workspace + '\0' + id);
+  const { workspace } = ctx;
+  const key = id => path.basename(ctx.bindingPath(id));
   const legacy = new Map();
   for (const id of supplied) {
     legacy.set(key(id), id);

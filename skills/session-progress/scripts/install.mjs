@@ -51,32 +51,38 @@ const compactRule = [
 ].join('\n') + '\n';
 const savedRule = [
   begin,
-  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。未绑定的旧会话正常聊天不建档、不编号、不保存。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
+  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。session:null只表示没有绑定记录，未绑定的旧会话正常聊天不建档、不编号、不保存，新会话按 Skill 验证后建档。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
     '已绑定的会话每轮最终回复前自动保存，重要裁定及时记录。压缩后先用 capture current session 重新读取当前快照、关键记录和版本。明确只读、不留档或子代理跳过写入。',
   end
 ].join('\n') + '\n';
 const checkSaveRule = [
   begin,
-  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。未绑定的旧会话正常聊天不建档、不编号、不保存。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
+  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。session:null只表示没有绑定记录，未绑定的旧会话正常聊天不建档、不编号、不保存，新会话按 Skill 验证后建档。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
     '已绑定的会话每轮最终回复前保存，重要裁定和验证结果即时记录。压缩后先用 capture current session 重读当前快照、关键记录和版本。收到保存检查提醒时先核对本轮是否允许保存，不重复建档或回复。明确只读、不留档或子代理跳过写入。',
   end
 ].join('\n') + '\n';
 const historyRule = [
   begin,
-  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。未绑定的旧会话正常聊天不建档、不编号、不保存。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
+  '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。仅对确认在启用后新开的会话首轮自动建档。session:null只表示没有绑定记录，未绑定的旧会话正常聊天不建档、不编号、不保存，新会话按 Skill 验证后建档。“整理所有会话”仅限新会话首条请求，发起会话不建档。“继续1”等编号按索引恢复。' +
     '已绑定会话每轮最终回复前保存，重要裁定和验证结果即时记录。压缩后先用 capture current session 重读进度。Codex 整理当前会话、压缩恢复和每轮保存前用 capture current session --history 逐页核对未处理记录，保存时带 --through。历史仅供核对。明确只读、不留档或子代理跳过写入。',
   end
 ].join('\n') + '\n';
 const resumeRule = [
   begin,
   '主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。明确要求“继续1”、resume 1 或按主题续接时，先续接并读完最新进度，再回答或执行同条消息的后续要求。恢复前如需发进度消息，只说明正在续接。' +
-    '仅对确认在启用后新开且没有要求续接的会话首轮自动建档。未绑定的旧会话正常聊天不建档、不编号、不保存。“整理所有会话”仅限新会话首条请求，发起会话不建档。' +
+    '仅对确认在启用后新开且没有要求续接的会话首轮自动建档。session:null只表示没有绑定记录，未绑定的旧会话正常聊天不建档、不编号、不保存，新会话按 Skill 验证后建档。“整理所有会话”仅限新会话首条请求，发起会话不建档。' +
     '已绑定会话每轮最终回复前保存，重要裁定和验证结果即时记录。压缩后先用 capture current session 重读进度。Codex 整理当前会话、压缩恢复和每轮保存前用 capture current session --history 逐页核对未处理记录，保存时带 --through。历史仅供核对。明确只读、不留档或子代理跳过写入。',
   end
 ].join('\n') + '\n';
 const menuRule = resumeRule.replace(end,
   '用户从菜单选择 session-progress 或 sp- 快捷命令时，先按主 Skill 的快捷命令表处理，跳过普通自动建档。sp-resume 优先恢复进度。sp-view 和 sp-list 全程只读。sp-capture-all 仍限新会话首条请求。\n' + end);
-const rule = menuRule.replace(end, '新主会话首条实质任务按 Skill 规则自动建档。未建档的旧会话仅在用户明确选择整理或续接时处理。会话归档、恢复和删除交由客户端状态同步。\n' + end);
+const previousMenuRule = menuRule.replace(end, '新主会话首条实质任务按 Skill 规则自动建档。未建档的旧会话仅在用户明确选择整理或续接时处理。会话归档、恢复和删除交由客户端状态同步。\n' + end);
+const firstMessageRule = previousMenuRule
+  .replace(/仅对确认在启用后新开.*?发起会话不建档。/, '确认是启用后新开的主会话后，无论首条消息类型，都在处理首个用户消息前按 Skill 建立progress文档并同步会话名。session:null只表示没有绑定记录，不表示可以跳过新会话建档。')
+  .replace('明确只读、不留档或子代理跳过写入。', '用户明确要求不留档或当前为子代理时跳过写入。')
+  .replace('首条实质任务按 Skill 规则自动建档。', '首轮按 Skill 规则自动建档并同步会话名。');
+const rule = firstMessageRule.replace('用 capture current session --history 逐页核对未处理记录，保存时带 --through。',
+  '按 Skill 核对历史。Codex 桌面端有 read_thread 时优先用 --codex-app 建档或续接，调用 set_thread_title 后回读标题，保存进度用 --app-turn。其他 Codex 环境用 capture current session --history 和 --through。');
 
 function check(ok, message) {
   if (!ok) {
@@ -110,17 +116,30 @@ function insideRepository(folder) {
 const userRule = text => text.replace('主会话先读本文件同目录下的 .agents/skills/session-progress/SKILL.md。',
   '若当前用户安装了 ~/.agents/skills/session-progress/SKILL.md，主会话先读该文件并使用其中的全局脚本。未安装时跳过本段。');
 const linkedRule = userRule(rule);
+const previousAntigravityRule = userRule(firstMessageRule)
+  .replaceAll('同步会话名', '在首条回复中显示完整带号标题')
+  .replace('Codex 整理当前会话、压缩恢复和每轮保存前用 capture current session --history 逐页核对未处理记录，保存时带 --through。',
+    '只用本次可信 Hook 提供的 --ag 标识自动建档，按 Skill 回查和保存。侧栏由用户改名。Stop 提醒只补查一次，不另建任务。');
 
-function planRule(file, remove, linked) {
+const antigravityRule = previousAntigravityRule.replace('侧栏由用户改名。',
+  '脚本通过 ConversationService 同步并回读当前主会话标题。未确认时保留进度并说明，按 Skill 仅重试标题同步。');
+
+// Accept only exact managed blocks on upgrade.
+const priorBlocks = [firstMessageRule, previousMenuRule, menuRule, resumeRule, historyRule, checkSaveRule, savedRule];
+const managedBlocks = [rule, ...priorBlocks, ...priorBlocks.map(block => block
+  .replace('session:null只表示没有绑定记录，', '').replace('，新会话按 Skill 验证后建档。','。')),
+  compactRule, previousTurnRule, previousRule, previousRule.replace('“继续1”', '“继续351”')];
+const knownBlocks = [...new Set([antigravityRule, previousAntigravityRule, ...managedBlocks, ...managedBlocks.map(userRule)])];
+
+function planRule(file, remove, template) {
   const exists = fs.existsSync(file);
   const original = exists ? fs.readFileSync(file) : Buffer.alloc(0);
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(original);
   const nl = text.includes('\r\n') ? '\r\n' : '\n';
-  const block = (linked ? linkedRule : rule).replaceAll('\n', nl);
+  const block = template.replaceAll('\n', nl);
   const mark = text.includes(begin) || text.includes(end);
   if (mark) {
-    const installed = [linkedRule, rule, menuRule, userRule(menuRule), resumeRule, historyRule, checkSaveRule, savedRule, compactRule, previousTurnRule,
-      previousRule, previousRule.replace('“继续1”', '“继续351”')]
+    const installed = knownBlocks
       .map(candidate => candidate.replaceAll('\n', nl))
       .find(candidate => text.includes(candidate));
     check(text.split(begin).length === 2 && text.split(end).length === 2 && installed,
@@ -149,7 +168,13 @@ function planUserRules(root, settings, edits, remove) {
       continue;
     }
     const file = guard(root, name);
-    const edit = planRule(file, !wanted, true);
+    // An explicitly emptied, previously managed Codex entry should stay empty on update.
+    if (wanted && name === active && Object.hasOwn(owners, name) &&
+        fs.existsSync(file) && !fs.readFileSync(file, 'utf8').trim()) {
+      next[name] = owners[name];
+      continue;
+    }
+    const edit = planRule(file, !wanted, name.startsWith('.gemini/') ? antigravityRule : linkedRule);
     if (wanted) {
       next[name] = owners[name] ?? !fs.existsSync(file);
     }
@@ -369,7 +394,7 @@ async function main() {
     'scripts/antigravity.mjs', 'scripts/codex.mjs', 'scripts/checkpoint.mjs', 'scripts/history.mjs', 'scripts/capture-all.mjs', 'scripts/version.mjs', 'scripts/install-toml.mjs', 'references/capture-all.md',
     'scripts/rename.mjs', 'scripts/shortcuts.mjs', 'scripts/workspace.mjs', 'scripts/lifecycle.mjs', 'scripts/recycle.mjs',
     'scripts/launcher.mjs', 'scripts/node-runtime.cjs', 'scripts/run.ps1', 'scripts/run.sh',
-    'references/checkpoints.md', 'references/shortcuts.md', 'agents/openai.yaml'].map(
+    'references/checkpoints.md', 'references/shortcuts.md', 'references/session-management.md', 'agents/openai.yaml'].map(
     name => [name, fs.readFileSync(path.join(source, name))]));
   const license = path.join(inPlace ? source : packageRoot, 'LICENSE');
   if (fs.existsSync(license)) {
@@ -457,7 +482,7 @@ async function main() {
     if (fs.existsSync(override) && fs.readFileSync(override, 'utf8').trim()) {
       entries.push(override);
     }
-    edits.push(...entries.map(file => planRule(file, remove, linked)).filter(Boolean));
+    edits.push(...entries.map(file => planRule(file, remove, linked ? linkedRule : rule)).filter(Boolean));
   }
   planProjectHooks(root, dest, settings, edits, remove, values['no-compact-hook']);
   if (!linked && (settings.hooksEnabled || (remove && settings.antigravity))) {

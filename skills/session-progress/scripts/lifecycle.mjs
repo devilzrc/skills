@@ -2,14 +2,15 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { userRoot } from './workspace.mjs';
+import { userRoot, workspaceKey } from './workspace.mjs';
 import { recycle } from './recycle.mjs';
-import { antigravity } from './antigravity.mjs';
+import { antigravity, readBoundThreads } from './antigravity.mjs';
+import { explicitReadOnlyRequest } from './history.mjs';
 
 const home = path.resolve(process.env.CODEX_HOME || path.join(userRoot, '.codex'));
 const nativeId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-// Codex moves the same rollout between these two stores. Never open its contents.
+// Lifecycle checks only need the locations, never the contents.
 function locations(file, id) {
   const match = /^rollout-(\d{4})-(\d\d)-(\d\d)T\d\d-\d\d-\d\d-(.+)\.jsonl$/.exec(file);
   if (!match || !nativeId.test(id) || match[4] !== id) {
@@ -32,6 +33,53 @@ function present(file) {
   return true;
 }
 
+// A read-only command must not create a marker. Only inspect the public request
+// for this exact Stop event, in a bounded tail of its own active rollout.
+export function readOnlyTurn(event) {
+  const file = event.transcript_path;
+  if (!file || !event.turn_id) {
+    return false;
+  }
+  try {
+    const paths = locations(path.basename(file), event.session_id);
+    if (!paths || !path.isAbsolute(file) || path.relative(paths.active, file) || !present(file)) {
+      return false;
+    }
+    const fd = fs.openSync(file, 'r');
+    let tail;
+    try {
+      const size = fs.fstatSync(fd).size;
+      const buffer = Buffer.alloc(Math.min(size, 1024 * 1024));
+      const n = fs.readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+      tail = buffer.toString('utf8', 0, n);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let current = false;
+    let request = '';
+    for (const line of tail.split('\n')) {
+      if (!line.startsWith('{') || !/"type"\s*:\s*"(task_started|user_message)"|"role"\s*:\s*"user"/.test(line)) {
+        continue;
+      }
+      const { type, payload } = JSON.parse(line);
+      if (type === 'event_msg' && payload?.type === 'task_started') {
+        current = payload.turn_id === event.turn_id;
+        request = '';
+      } else if (current && type === 'event_msg' && payload?.type === 'user_message') {
+        request = payload.message;
+      } else if (current && type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
+        request = payload.content.filter(p => p.type === 'input_text').map(p => p.text).join('\n');
+      }
+    }
+    const text = request.trim();
+    return explicitReadOnlyRequest(text) ||
+      /^(?:[/$]sp-(?:list|view)(?:\s|$)|\[\$sp-(?:list|view)\]\(|(?:只|仅)?(?:查看进度|列出任务)(?:\s|\d|$))/i.test(text) ||
+      /^(?:(?:本次|本轮|此次)(?:对话)?)?(?:不留档|不要记录|禁止保存|禁止写入)|^(?:no[- ]record|do not (?:save|record))\b/i.test(text);
+  } catch {
+    return false;
+  }
+}
+
 export function observe(thread, hash) {
   if (!thread?.path || !nativeId.test(thread.id)) {
     return;
@@ -44,6 +92,19 @@ export function observe(thread, hash) {
     }
   } catch {
     // An unavailable local store must not interrupt saving a checkpoint.
+  }
+}
+
+export function rolloutArchived(thread) {
+  if (!thread.path) {
+    return;
+  }
+  const paths = locations(path.basename(thread.path), thread.id);
+  if (paths && Object.values(paths).some(file => path.relative(file, thread.path) === '')) {
+    const state = visible(paths);
+    if (state === 'active' || state === 'archive') {
+      return state === 'archive';
+    }
   }
 }
 
@@ -69,12 +130,11 @@ async function missing(client, id) {
 }
 
 // Antigravity has an archive bit, but a missing row is not proof of deletion.
-function antigravityState(ctx, info, dirs) {
+function antigravityState(ctx, info, threads) {
   try {
-    const client = antigravity(info.threadId);
-    dirs?.add(client.root);
-    const thread = client.read(info.threadId, false);
-    if (ctx.boundSession(thread.id) === String(info.id) && ctx.inScope(thread) && thread.archived !== null) {
+    // Just before moving a task, read again inside the lock without using the planning snapshot.
+    const thread = threads ? threads.get(info.threadId) : antigravity(info.threadId).read(info.threadId, false);
+    if (thread && ctx.boundSession(thread.id) === String(info.id) && ctx.inScope(thread) && thread.archived !== null) {
       return thread.archived ? 'archive' : 'active';
     }
   } catch {
@@ -83,10 +143,10 @@ function antigravityState(ctx, info, dirs) {
   return 'unknown';
 }
 
-async function inspect(ctx, info, connect, dirs) {
+async function inspect(ctx, info, connect, dirs, threads) {
   const id = info.threadId;
   if (id?.startsWith('ag:')) {
-    return antigravityState(ctx, info, dirs);
+    return antigravityState(ctx, info, threads);
   }
   if (!nativeId.test(id) || ctx.boundSession(id) !== String(info.id)) {
     return 'unknown';
@@ -143,7 +203,7 @@ function members(ctx) {
     const file = ctx.recordPath(name.slice(0,-5));
     const text = fs.readFileSync(file, 'utf8');
     const info = JSON.parse(text);
-    if (info.workspace !== ctx.workspace) {
+    if (workspaceKey(info.workspace) !== ctx.workspace) {
       continue;
     }
     if (name !== info.id + '.json' || !Number.isSafeInteger(info.task) || info.task < 1) {
@@ -199,6 +259,15 @@ export async function reconcile(ctx) {
     return { dirs, changes };
   }
   const snapshots = await ctx.locked(() => members(ctx));
+  const keys = new Set();
+  for (const group of snapshots.values()) {
+    for (const {info} of group) {
+      if (info.threadId?.startsWith('ag:')) {
+        keys.add(info.threadId);
+      }
+    }
+  }
+  const threads = readBoundThreads(keys, dirs);
   try {
     const plans = [];
     for (const [task, group] of snapshots) {
@@ -208,7 +277,7 @@ export async function reconcile(ctx) {
       for (const row of group) {
         const proof = row.info.codex;
         try {
-          row.state = await inspect(ctx, row.info, connect, dirs);
+          row.state = await inspect(ctx, row.info, connect, dirs, threads);
           row.changed = proof !== row.info.codex;
         } catch {
           row.state = 'unknown';
