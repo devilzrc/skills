@@ -121,6 +121,7 @@ export async function reviewHistory(client, threadId, key, after, options) {
   const digest = createHash('sha256').update(JSON.stringify([key, threadId, after, mode, detail, part]));
   let anchor = start;
   let last;
+  let coveredTurn;
   let length = 0;
   let rows = 0;
   let excerpt = '';
@@ -161,6 +162,9 @@ export async function reviewHistory(client, threadId, key, after, options) {
       break;
     }
     last = { turnId, itemId: item.id, hash: entry.historyHash ?? hash(row) };
+    if (turnId === options.pendingTurn) {
+      coveredTurn = turnId;
+    }
     digest.update(JSON.stringify(last));
     rows++;
     // Hash the whole window, but stop formatting once a following character is known to exist.
@@ -184,7 +188,7 @@ export async function reviewHistory(client, threadId, key, after, options) {
   check(!token || (rows === count && match[4] === signature(offset)), '会话历史已变化，请从第一页重新读取。');
   if (through) {
     check(last, '没有可确认的记录。');
-    return { position: last };
+    return { position: last, coveredTurn };
   }
   check(!offset || offset < length, '历史分页位置无效。');
   excerpt = excerpt.replace(/[\uD800-\uDBFF]$/, '');

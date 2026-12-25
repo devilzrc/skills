@@ -8,7 +8,7 @@ import { userRoot, userManifest, projectRoot, sharedParent, readSettings, withFi
 import { parseArgs } from 'node:util';
 import { bodyOf, cleanText, mergeCheckpoint, needsFactReview, hasPendingReview,
   markReview, pendingReview, compareFacts, finishFactReview } from './checkpoint.mjs';
-import { observe, reconcile, startObserver, observeSessions, readOnlyTurn } from './lifecycle.mjs';
+import { observe, reconcile, startObserver, observeSessions, readOnlyTurn, skipProgressPrompt } from './lifecycle.mjs';
 import { listRecycled, recycledEntry, restore } from './recycle.mjs';
 import { antigravity, lastRequestTime, readAntigravityEvent, startupHint, syncAntigravityTitle } from './antigravity.mjs';
 import { launcherCommand, useLauncher } from './launcher.mjs';
@@ -16,6 +16,7 @@ import { redact, reviewHistory } from './history.mjs';
 import { batchFile, captureAll, indexedThreads, inScope, listSessions, parseBatch } from './capture-all.mjs';
 
 const argv = process.argv.slice(2);
+const codexHooks = ['compact-hook','save-hook','prompt-hook','lifecycle-hook'];
 const desktop = argv[0] === '--codex-app';
 if (desktop) {
   argv.shift();
@@ -52,7 +53,7 @@ if ((!installed && !capture && !batch && !standalone) || path.relative(root, use
     emptyAntigravityResponse();
     process.exit(0);
   }
-  if (installed && ['compact-hook','save-hook','lifecycle-hook'].includes(argv[0])) {
+  if (installed && codexHooks.includes(argv[0])) {
     console.log('{}');
     process.exit(0);
   }
@@ -174,7 +175,7 @@ function write(file, contents) {
 }
 
 // Renumbering holds this lock through title verification and the local switch.
-async function locked(action) {
+async function locked(action, retries) {
   fs.mkdirSync(sessions, { recursive: true });
   return withFileLock(checkPath(path.join(sessions, 'write.lock')), () => {
     const ignore = path.join(store, '.gitignore');
@@ -182,7 +183,7 @@ async function locked(action) {
       fs.writeFileSync(ignore, '*\n', { flag: 'wx' });
     }
     return action();
-  });
+  }, retries);
 }
 
 function recordPath(id) {
@@ -249,7 +250,8 @@ function showTask({ info, fileName, text, archived, rev }, includeText = true, d
     titlePending = true;
   }
   console.log(JSON.stringify({ title, task: info.task, session: info.id, rev, archived,
-    file:fileName, titleWarning, titlePending, appTurn:info.appTurn, reviewFacts:needsFactReview(text) || undefined,
+    file:fileName, titleWarning, titlePending, appTurn:info.appTurn, pendingTurn:info.pendingTurn,
+    reviewFacts:needsFactReview(text) || undefined,
     reviewPending:hasPendingReview(text) || undefined }));
   if (includeText) {
     console.log(text.trimEnd());
@@ -646,19 +648,47 @@ async function lifecycleContext() {
 }
 
 // Additional developer context must never include free-form checkpoint or transcript text.
+function promptReminder(event) {
+  const prompt = typeof event.prompt === 'string' ? event.prompt.trim() : '';
+  if (event.hook_event_name !== 'UserPromptSubmit' || event.permission_mode === 'plan' ||
+      !prompt || skipProgressPrompt(prompt)) {
+    return {};
+  }
+  const task = currentRecord(event.session_id);
+  if (!task || task.archived || task.info.threadId !== event.session_id ||
+      (!task.info.pendingTurn && !hasPendingReview(task.text)) || batchInitiator(event.session_id)) {
+    return {};
+  }
+  return { hookSpecificOutput: {
+    hookEventName: 'UserPromptSubmit',
+    additionalContext: 'Session Progress [' + task.info.id + '] has a pending save or review. ' +
+      'Respect read-only, no-record, bulk and explicit commands first. If permitted, follow the installed session-progress skill. ' +
+      'Run capture current session and recheck the binding. Finish pending fact review first. ' +
+      'For pendingTurn, review unread public history including that turn and save with the latest revision ' +
+      '(Desktop read_thread and --app-turn, otherwise --history and --through). Never advance past gaps. ' +
+      'Continue the current request without repeating earlier answers. Do not enroll or rename for recovery.',
+  } };
+}
+
 async function runHook(mode) {
   const event = JSON.parse(fs.readFileSync(0, 'utf8'));
   if (!event.session_id || (hostKey && event.session_id !== hostKey) || event.agent_id ||
       !event.cwd || path.relative(cwd, fs.realpathSync(event.cwd)) !== '') {
     return {};
   }
+  if (mode === 'prompt-hook') {
+    return promptReminder(event);
+  }
   if (mode === 'save-hook' && event.hook_event_name !== 'Stop') {
     return {};
   }
   const task = mode === 'lifecycle-hook' ? null : currentRecord(event.session_id);
-  if (mode === 'save-hook' && task && event.stop_hook_active === false &&
-      task.info.appTurn !== event.turn_id && readOnlyTurn(event)) {
-    return {};
+  let readOnly;
+  if (mode === 'save-hook' && task && event.stop_hook_active === false && task.info.appTurn !== event.turn_id) {
+    readOnly = readOnlyTurn(event);
+    if (readOnly) {
+      return {};
+    }
   }
   if (installed && (configured || userAuto) && /^[a-f0-9-]{36}$/i.test(event.session_id) &&
       ['SessionStart', 'SessionEnd', 'Stop'].includes(event.hook_event_name)) {
@@ -684,16 +714,16 @@ async function runHook(mode) {
   if (!task) {
     return {};
   }
-  const script = fileURLToPath(import.meta.url);
-  const helper = (globalEntry ? script : path.relative(cwd, script)).split(path.sep).join('/');
-  const command = (useLauncher ? launcherCommand(path.dirname(script)) + ' progress'
-    : 'node ' + (globalEntry ? JSON.stringify(helper) : helper)) + ' capture current session';
   if (mode === 'save-hook') {
-    return checkSave(event, task, command);
+    return checkSave(event, task, readOnly === false);
   }
   if (event.hook_event_name !== 'SessionStart' || event.source !== 'compact') {
     return {};
   }
+  const script = fileURLToPath(import.meta.url);
+  const helper = (globalEntry ? script : path.relative(cwd, script)).split(path.sep).join('/');
+  const command = (useLauncher ? launcherCommand(path.dirname(script)) + ' progress'
+    : 'node ' + (globalEntry ? JSON.stringify(helper) : helper)) + ' capture current session';
   return { hookSpecificOutput: {
     hookEventName: 'SessionStart',
     additionalContext: 'Session Progress [' + task.info.id + '] is bound. Before the next task action, ' +
@@ -710,11 +740,19 @@ async function runHook(mode) {
 }
 
 // Codex generates UUIDv7 turn IDs. Their first 48 bits are Unix milliseconds.
+function turnTimestamp(turnId) {
+  const id = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(turnId);
+  return id ? Number.parseInt(id[1] + id[2], 16) : NaN;
+}
+
+function coversTurn(through, pending) {
+  return Boolean(through && pending) && (through === pending || turnTimestamp(through) > turnTimestamp(pending));
+}
+
 // For older IDs query only turn metadata from App Server.
 async function turnStart(event) {
-  const id = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(event.turn_id);
-  if (id) {
-    const start = Number.parseInt(id[1] + id[2], 16);
+  const start = turnTimestamp(event.turn_id);
+  if (Number.isFinite(start)) {
     return start <= Date.now() ? start : null;
   }
   let client;
@@ -804,7 +842,33 @@ async function runAntigravity() {
   }));
 }
 
-async function checkSave(event, task, command) {
+async function deferSave(event, task, start) {
+  if (task.info.threadId !== event.session_id || !uuid.test(event.turn_id) ||
+      coversTurn(task.info.pendingTurn, event.turn_id)) {
+    return;
+  }
+  // Stop must not wait behind a long title sync or overwrite a concurrent save.
+  try {
+    if (batchInitiator(event.session_id)) {
+      return;
+    }
+    await locked(() => {
+      const latest = currentRecord(event.session_id);
+      if (!latest || latest.archived || latest.info.id !== task.info.id ||
+          latest.info.threadId !== event.session_id || savedTime(latest) >= start ||
+          coversTurn(latest.info.appTurn, event.turn_id) || coversTurn(latest.info.pendingTurn, event.turn_id)) {
+        return;
+      }
+      // Preserve the session's own title even if lookup displayed the shared title.
+      const info = readInfo(latest.info.id);
+      write(recordPath(info.id), JSON.stringify({...info, pendingTurn:event.turn_id}));
+    }, 2);
+  } catch {
+    // Keep the warning even if the index is busy or not writable.
+  }
+}
+
+async function checkSave(event, task, canDefer) {
   if (event.stop_hook_active !== false || typeof event.turn_id !== 'string' || !event.turn_id ||
       task.archived || event.permission_mode === 'plan') {
     return {};
@@ -813,21 +877,17 @@ async function checkSave(event, task, command) {
   if (!start || start < 0) {
     return {};
   }
-  const saved = savedTime(task) >= start;
-  if (hasPendingReview(task.text)) {
-    return { decision:'block', reason:reviewReminder(task, command, saved) };
+  const saved = savedTime(task) >= start || coversTurn(task.info.appTurn, event.turn_id);
+  if (!saved && canDefer) {
+    await deferSave(event, task, start);
   }
-  if (saved) {
+  const saveNotice = saved ? '' : '本轮进度可能未保存。';
+  const reviewNotice = hasPendingReview(task.text) ? '关键记录待复核。' : '';
+  if (!saveNotice && !reviewNotice) {
     return {};
   }
-  return {
-    decision: 'block',
-    reason: 'Session Progress [' + task.info.id + '] has no verified save this turn. Respect all previous ' +
-      'read-only, no-record and permission constraints. If saving is prohibited, skip it. Otherwise run ' +
-      command + ', review unread public messages via read_thread on Desktop (--app-turn) or --history otherwise ' +
-      '(--through only after full review). Save once with the current revision and --patch or --unchanged. ' +
-      'Never create a new session or guess missing facts. Finish without repeating the prior answer.',
-  };
+  // A blocking Stop decision sends its reason back to Codex as a new prompt.
+  return { systemMessage: `Session Progress [${task.info.id}] ${saveNotice}${reviewNotice}` };
 }
 
 async function reviewCurrent(client, task) {
@@ -840,6 +900,7 @@ async function reviewCurrent(client, task) {
   const key = hash(JSON.stringify([workspace, session, rev]));
   const result = await reviewHistory(client, hostKey, key, task?.info.history, {
     next: capture.next, through: capture.through, fromStart: capture['from-start'],
+    pendingTurn: task?.info.pendingTurn,
     detail: capture.detail, part: capture.part, smallPage: capture['small-page'],
   });
   return { session, rev, ...result, thread: capture.through ? thread : undefined };
@@ -925,7 +986,12 @@ async function captureCurrent() {
             try {
               const position = reviewed ? { history:reviewed.position, codex:observe(thread, hash) ?? task.info.codex }
                 : { appTurn };
-              write(recordPath(id), JSON.stringify({ ...task.info, ...position }));
+              const updated = { ...task.info, ...position };
+              if (updated.pendingTurn && (reviewed?.coveredTurn === updated.pendingTurn ||
+                  coversTurn(appTurn, updated.pendingTurn))) {
+                delete updated.pendingTurn;
+              }
+              write(recordPath(id), JSON.stringify(updated));
             } catch (error) {
               throw new Error('进度已保存，历史位置未更新，请重读后合并。' + error.message);
             }
@@ -1009,7 +1075,7 @@ async function run([mode, ...args]) {
     agClient.current = agClient.read(hostKey, false);
     requireValue(inScope({ workspace, workspaceFor, contains }, agClient.current), 'Antigravity 会话不属于当前工作副本。');
   }
-  if (['compact-hook','save-hook','lifecycle-hook'].includes(mode) && !args.length) {
+  if (codexHooks.includes(mode) && !args.length) {
     return console.log(JSON.stringify(await runHook(mode)));
   }
   if (installed && (configured || userAuto) && !args.length && mode === 'observe-sessions') {
@@ -1084,6 +1150,9 @@ try {
 } catch (e) {
   if (agMode) {
     emptyAntigravityResponse();
+  } else if (argv[0] === 'prompt-hook') {
+    // A stale or unreadable binding must never reject the user's prompt.
+    console.log('{}');
   } else {
     console.error(e.message);
     process.exitCode = 1;

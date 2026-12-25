@@ -33,17 +33,24 @@ function present(file) {
   return true;
 }
 
-// A read-only command must not create a marker. Only inspect the public request
-// for this exact Stop event, in a bounded tail of its own active rollout.
+export function skipProgressPrompt(text) {
+  return explicitReadOnlyRequest(text) ||
+    /^(?:[/$]sp-(?:list|view|capture-all)(?:\s|$)|\[\$sp-(?:list|view|capture-all)\]\(|(?:只|仅)?(?:查看进度|列出任务)(?:\s|\d|$)|整理所有会话|capture all sessions\b)/i.test(text) ||
+    /(?:^|[，。！？,!\s])(?:本次|本轮|此次)?(?:对话)?(?:不(?:要)?(?:留档|记录|保存)|禁止保存|禁止写入|只读不写|只读(?:$|[，。！？,!]))/i.test(text) ||
+    /\b(?:no[- ]record|(?:do not|don't) (?:save|record|keep a record))\b|^read[- ]only[.!]?$/i.test(text);
+}
+
+// Only an identified writable request can create a marker. Missing evidence
+// still permits a warning, so distinguish unknown from an explicit opt-out.
 export function readOnlyTurn(event) {
   const file = event.transcript_path;
   if (!file || !event.turn_id) {
-    return false;
+    return;
   }
   try {
     const paths = locations(path.basename(file), event.session_id);
     if (!paths || !path.isAbsolute(file) || path.relative(paths.active, file) || !present(file)) {
-      return false;
+      return;
     }
     const fd = fs.openSync(file, 'r');
     let tail;
@@ -56,7 +63,7 @@ export function readOnlyTurn(event) {
       fs.closeSync(fd);
     }
     let current = false;
-    let request = '';
+    let readOnly;
     for (const line of tail.split('\n')) {
       if (!line.startsWith('{') || !/"type"\s*:\s*"(task_started|user_message)"|"role"\s*:\s*"user"/.test(line)) {
         continue;
@@ -64,19 +71,26 @@ export function readOnlyTurn(event) {
       const { type, payload } = JSON.parse(line);
       if (type === 'event_msg' && payload?.type === 'task_started') {
         current = payload.turn_id === event.turn_id;
-        request = '';
-      } else if (current && type === 'event_msg' && payload?.type === 'user_message') {
+        readOnly = undefined;
+        continue;
+      }
+      if (!current || readOnly) {
+        continue;
+      }
+      let request;
+      if (type === 'event_msg' && payload?.type === 'user_message') {
         request = payload.message;
-      } else if (current && type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
+      } else if (type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
         request = payload.content.filter(p => p.type === 'input_text').map(p => p.text).join('\n');
       }
+      const text = request?.trim();
+      if (text && !text.startsWith('# AGENTS.md instructions') && !text.startsWith('<environment_context>')) {
+        readOnly = skipProgressPrompt(text);
+      }
     }
-    const text = request.trim();
-    return explicitReadOnlyRequest(text) ||
-      /^(?:[/$]sp-(?:list|view|capture-all)(?:\s|$)|\[\$sp-(?:list|view|capture-all)\]\(|(?:只|仅)?(?:查看进度|列出任务)(?:\s|\d|$)|整理所有会话|capture all sessions\b)/i.test(text) ||
-      /^(?:(?:本次|本轮|此次)(?:对话)?)?(?:不留档|不要记录|禁止保存|禁止写入)|^(?:no[- ]record|do not (?:save|record))\b/i.test(text);
+    return readOnly;
   } catch {
-    return false;
+    return;
   }
 }
 

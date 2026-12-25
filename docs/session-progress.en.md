@@ -107,7 +107,8 @@ Windows treats `D:` and `d:` as the same drive. Existing bindings and batches wo
 | Event | Codex argument | Antigravity argument | Purpose |
 | --- | --- | --- | --- |
 | `SessionStart` | `compact-hook` | `ag-start` | Check the first turn. In Codex, prompt the agent to reread progress after compaction |
-| `Stop` | `save-hook` | `ag-stop` | Request at most one follow-up for a missed save |
+| `UserPromptSubmit` | `prompt-hook` | — | Remind the agent about a missed save or pending review in the original chat |
+| `Stop` | `save-hook` | `ag-stop` | Codex warns and marks eligible missed saves. Antigravity can request one follow-up. |
 | `SessionEnd` | `lifecycle-hook` | — | Check chat status. Closing a chat alone does not archive it |
 
 ### Try it
@@ -291,7 +292,15 @@ When writing progress or batch state, the script can recover a lock left by a lo
 
 After compaction, Codex prompts the agent to reload the checkpoint and review pending messages in the original checkout. The agent resumes quietly and reports gaps in history or failed saves. In Antigravity, ask the agent to “Reread the checkpoint and check for missing decisions.”
 
-Both clients use `Stop` for at most one follow-up check. It never writes summaries. Codex compares the [turn ID](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) [UUIDv7 timestamp](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7) with the save time and queries App Server for older formats. It skips verified progress views and no-record requests. If the current public request is unavailable, the check may still run. The agent must honor read-only restrictions. Antigravity checks a tracked main chat only on normal idle completion.
+### Deferred saves in Codex
+
+Codex still saves progress before replying. If `Stop` cannot confirm a save or finds a pending review, it displays a [`systemMessage`](https://learn.chatgpt.com/docs/hooks#common-output-fields) without starting another request. For an eligible missed save it records just the latest turn ID (`pendingTurn`) in the original chat's local index. It never copies the conversation into the marker.
+
+On your next ordinary message in **the original chat**, [`UserPromptSubmit`](https://learn.chatgpt.com/docs/hooks#userpromptsubmit) reminds the agent to review and save missed progress. This works after a restart. Progress views, no-record requests and bulk operations skip recovery. Only a successful save covering the marked turn clears it. Using `resume 1` in a different chat leaves the original marker intact.
+
+Review the new `prompt-hook` after upgrading. If the transcript is missing, the request cannot be verified, the index is busy or the hook is disabled, the reminder may be unavailable. Send `$sp-capture` in the original chat to recover manually.
+
+Codex compares the [turn ID](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) [UUIDv7 timestamp](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7) with the save time and queries App Server for older formats. It skips verified progress views and no-record requests. If the current public request is unavailable, a warning may still appear. Antigravity can request one follow-up for a missed save or pending review when a tracked main chat finishes normally and becomes idle. Neither client's `Stop` hook writes summaries.
 
 ### Incremental history review
 

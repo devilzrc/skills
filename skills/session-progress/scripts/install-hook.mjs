@@ -10,6 +10,7 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
 const events = {
   SessionStart: { matcher: '^(startup|resume|clear|fork|compact)$', action: 'compact-hook', status: 'Check session and restore progress' },
   SessionEnd: { action: 'lifecycle-hook', status: 'Reconcile saved chat status' },
+  UserPromptSubmit: { action: 'prompt-hook', status: 'Check for a missed save' },
   // Keep the old identity only to remove previously managed JSON groups.
   PreCompact: { retired: true, action: 'save-hook', status: 'Check save before compaction' },
   Stop: { action: 'save-hook', status: 'Check save before finishing' },
@@ -40,7 +41,7 @@ function isManualHook(group, event) {
     return false;
   }
   return Array.isArray(group?.hooks) && group.hooks.some(h => h?.type === 'command' &&
-    /session-progress[\\/]scripts[\\/](?:progress\.mjs["']?|run\.(?:ps1|sh)["']?\s+progress)\s+(compact-hook|save-hook|lifecycle-hook)\s*$/.test(h.command) &&
+    /session-progress[\\/]scripts[\\/](?:progress\.mjs["']?|run\.(?:ps1|sh)["']?\s+progress)\s+(compact-hook|save-hook|lifecycle-hook|prompt-hook)\s*$/.test(h.command) &&
     h.command.trimEnd().endsWith(events[event].action));
 }
 

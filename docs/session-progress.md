@@ -107,7 +107,8 @@ Windows 的 `D:` 和 `d:` 视为同一盘符。更新后可继续使用旧盘符
 | 事件 | Codex 参数 | Antigravity 参数 | 作用 |
 | --- | --- | --- | --- |
 | `SessionStart` | `compact-hook` | `ag-start` | 核实首轮。Codex 压缩后引导助手重读进度 |
-| `Stop` | `save-hook` | `ag-stop` | 轮末漏存时最多请求一次补查 |
+| `UserPromptSubmit` | `prompt-hook` | — | 原聊天有待补存或待复核内容时，提醒助手处理 |
+| `Stop` | `save-hook` | `ag-stop` | Codex 提示并标记可核实的漏存轮次，Antigravity 最多请求一次补查 |
 | `SessionEnd` | `lifecycle-hook` | — | 唤起状态检查，关闭聊天不等于归档 |
 
 ### 试用
@@ -291,7 +292,15 @@ Antigravity 脚本用 `--sync-titles` 启用批量同步，`--retry-title KEY` �
 
 Codex 压缩后会引导助手在原工作目录重读进度并核对未处理消息。正常恢复时直接继续任务，历史缺失或保存失败时才提示。Antigravity 没有这项自动引导，可说“先重读进度，核对遗漏的决定”。
 
-两端的 `Stop` 最多请求一次补查，不写摘要。Codex 比较[轮次 ID](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) 的 [UUIDv7 时间](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)与保存时间，旧格式查询 App Server。能从当前轮的公开请求识别查看进度或不留档时跳过。日志不可用时仍可能补查，助手须遵守只读限制。Antigravity 仅在已绑定主会话正常空闲结束且能核实漏存时提醒。
+### Codex 延迟补存
+
+Codex 在回复前照常保存。轮末 `Stop` 未确认保存或发现待复核记录时，通过 [`systemMessage`](https://learn.chatgpt.com/docs/hooks#common-output-fields) 提示，不追加请求。能核实本轮允许记录时，漏存只在原聊天的本地索引标记最新轮次 ID（`pendingTurn`），不复制聊天正文。
+
+下次在**原聊天**发送普通消息时，[`UserPromptSubmit`](https://learn.chatgpt.com/docs/hooks#userpromptsubmit) 提醒助手回查并补存。退出重开仍有效。查看进度、不留档和批量操作跳过。只有保存成功且回查覆盖待补轮次，才清除标记。另开聊天用 `继续1` 续接不会代替原聊天补存。
+
+升级后请审核新增的 `prompt-hook`。如果日志缺失、无法核实请求、索引被占用或 Hook 未启用，可能没有自动提醒。可在原聊天发送 `$sp-capture`。
+
+Codex 比较[轮次 ID](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs) 的 [UUIDv7 时间](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7)与保存时间，旧格式查询 App Server。能从本轮公开请求识别查看进度或不留档时跳过。日志不可用时仍可能提示。Antigravity 仅在已绑定主会话正常空闲结束时，针对漏存或待复核记录最多请求一次补查。两端的 `Stop` 都不写摘要。
 
 ### 增量回查会话历史
 

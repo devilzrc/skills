@@ -87,6 +87,7 @@ test('preview, repeat install and uninstall preserve existing instructions and l
   const launcher = /run\.(ps1|sh).* progress compact-hook$/;
   assert.match(hooks.hooks.SessionStart[0].hooks[0].command, useLauncher ? launcher : direct);
   assert.equal(hooks.hooks.PreCompact, undefined);
+  assert.match(hooks.hooks.UserPromptSubmit[0].hooks[0].command, / prompt-hook$/);
   assert.match(hooks.hooks.Stop[0].hooks[0].command, useLauncher ? /run\.(ps1|sh).* progress save-hook$/ : /progress\.mjs.* save-hook$/);
   assert.ok(read(override).startsWith('\uFEFF'));
   assert.ok(read(override).includes('每轮最终回复前'));
@@ -198,7 +199,8 @@ test('Codex compaction registration is idempotent and preserves other hooks and 
   const dir = fixture(t);
   const config = path.join(mkdir(dir, '.codex'), 'hooks.json');
   const independent = {matcher:'startup',hooks:[{type:'command',command:'echo existing'}]};
-  const settings = {description:'preserve',hooks:{SessionStart:[independent],Stop:[]}};
+  const otherPrompt = {hooks:[{type:'command',command:'echo other'}]};
+  const settings = {description:'preserve',hooks:{SessionStart:[independent],UserPromptSubmit:[otherPrompt],Stop:[]}};
   const original = '\uFEFF' + JSON.stringify(settings, null, 4).replaceAll('\n','\r\n') + '\r\n';
   fs.writeFileSync(config, original);
   install(dir,'--dry-run');
@@ -211,6 +213,8 @@ test('Codex compaction registration is idempotent and preserves other hooks and 
   const entries = jsonFile(config);
   assert.equal(entries.hooks.SessionStart.length,2);
   assert.deepEqual(entries.hooks.SessionStart[0],independent);
+  assert.equal(entries.hooks.UserPromptSubmit.length,2);
+  assert.deepEqual(entries.hooks.UserPromptSubmit[0],settings.hooks.UserPromptSubmit[0]);
   const newer = {hooks:[{type:'command',command:'echo newer'}]};
   entries.hooks.Stop.push(newer);
   fs.writeFileSync(config,JSON.stringify(entries));
@@ -298,6 +302,10 @@ const inlineHooks = [
   'type = "command"',
   'command = "echo other"',
   'command_windows = "echo other"',
+  '[[hooks.UserPromptSubmit]]',
+  '[[hooks.UserPromptSubmit.hooks]]',
+  'type = "command"',
+  'command = "echo previous"',
   '[[hooks.SubagentStart]]',
   'matcher = "*"',
   '[[hooks.SubagentStart.hooks]]',
@@ -318,7 +326,8 @@ test('inline Codex hooks use the same TOML file, keep trust state and preserve u
     install(dir);
     const once = read(file);
     assert.ok(once.startsWith(original));
-    assert.equal(once.split('Session Progress · ').length-1,3);
+    assert.equal(once.split('Session Progress · ').length-1,4);
+    assert.equal(once.split('[[hooks.UserPromptSubmit.hooks]]').length-1,2);
     assert.ok(!once.includes('[[hooks.PreCompact]]'));
     assert.equal(once.split('[[hooks.SessionStart]]').length-1,2);
     assert.ok(!fs.existsSync(path.join(dir,'.codex/hooks.json')));
@@ -399,7 +408,7 @@ test('each layer chooses its own source and uninstall keeps all user hooks', t =
   assert.ok(!fs.existsSync(path.join(dir,'hooks.json')));
   const managed=read(config);
   assert.ok(managed.startsWith(original));
-  assert.equal(managed.split('Session Progress · ').length-1,3);
+  assert.equal(managed.split('Session Progress · ').length-1,4);
   execute(project,[installer,'--project',project]);
   assert.ok(jsonFile(path.join(project,'.codex/hooks.json')).hooks.Stop);
   assert.equal(read(config),managed);
@@ -2476,7 +2485,7 @@ test('fact review stays pending across interruption, protects a newer revision a
   assert.equal(openThread(dir,'root',...capture).rev,done.rev);
 });
 
-test('Codex Stop requests the pending review once and a completed review does not move a history cursor',t=>{
+test('Codex Stop only warns about pending reviews and a completed review preserves the history cursor',t=>{
   const dir=fixture(t);
   install(dir);
   const original=json(patchTurn(dir,null,{summary:'first',add:{scope:'local rule'}}));
@@ -2484,11 +2493,18 @@ test('Codex Stop requests the pending review once and a completed review does no
   const hex=(Date.now()-2000).toString(16).padStart(12,'0');
   const event={hook_event_name:'Stop',session_id:'root',cwd:dir,stop_hook_active:false,
     turn_id:hex.slice(0,8)+'-'+hex.slice(8)+'-7000-8000-000000000001'};
-  const stop=(changes={})=>json(run(dir,[entry,'save-hook'],{thread:'root',input:JSON.stringify({...event,...changes})}));
-  const prompt=stop();
-  assert.equal(prompt.decision,'block');
-  assert.match(prompt.reason,/--review-facts/);
-  assert.doesNotMatch(prompt.reason,/local rule|removed/);
+  function stop(changes = {}) {
+    const input = {...event, ...changes};
+    return json(run(dir,[entry,'save-hook'],{thread:input.session_id, input:JSON.stringify(input)}));
+  }
+  assert.deepEqual(stop(),{systemMessage:'Session Progress [1] 关键记录待复核。'});
+  const prompt = () => json(run(dir,[entry,'prompt-hook'],{thread:'root',input:JSON.stringify({
+    hook_event_name:'UserPromptSubmit',session_id:'root',cwd:dir,prompt:'next request',
+  })}));
+  assert.match(prompt().hookSpecificOutput.additionalContext,/pending fact review/i);
+  openThread(dir,'other','resume',1);
+  assert.deepEqual(stop({session_id:'other'}),
+    {systemMessage:'Session Progress [1-1] 本轮进度可能未保存。关键记录待复核。'});
   assert.deepEqual(stop({stop_hook_active:true}),{});
   assert.deepEqual(stop({permission_mode:'plan'}),{});
   const hint=json(run(dir,[entry,'compact-hook'],{thread:'root',input:JSON.stringify({
@@ -2504,6 +2520,7 @@ test('Codex Stop requests the pending review once and a completed review does no
     {thread:'root',input:JSON.stringify({restore:['scope']})}));
   assert.equal(result.reviewPending,undefined);
   assert.deepEqual(stop(),{});
+  assert.deepEqual(prompt(),{});
   assert.equal(read(record),index);
   assert.match(read(result.file),/Preserve this/);
   assert.match(read(result.file),/New work/);
@@ -3308,7 +3325,117 @@ test('the registered compact command runs from a nested cwd mid-turn and leaves 
   assert.ok(current.includes(body));
 });
 
-test('Codex stays silent before compaction and retries a missed save only at Stop', t => {
+const missedSaveNotice = {systemMessage:'Session Progress [1] 本轮进度可能未保存。'};
+
+test('Codex defers missing saves to the next eligible prompt in the same chat across restarts', t => {
+  const {home,project,execute} = userFixture(t);
+  install(project);
+  // Keep the observer out of this fixture, as in the read-only Stop tests.
+  const config = path.join(project,'.agents/session-progress.json');
+  fs.renameSync(config,config+'.fixture');
+  const thread = '01234567-0000-7000-8000-000000000910';
+  const turn = '01234567-0011-7000-8000-000000000001';
+  const next = '01234567-0022-7000-8000-000000000002';
+  const dir = path.join(home,'.codex/sessions/2026/12/25');
+  fs.mkdirSync(dir,{recursive:true});
+  const file = path.join(dir,'rollout-2026-12-25T23-00-00-'+thread+'.jsonl');
+  const record = path.join(project,'.scratch/progress/.sessions/1.json');
+  const local = (...args) => json(execute(project,[entry,...args],{thread}));
+  const created = local('start','Private title');
+  const initial = read(created.file);
+  const hook = (name, fields) => json(execute(project,[entry,name],{
+    thread, input:JSON.stringify({session_id:thread,cwd:project,...fields}),
+  }));
+  const stop = (fields={}) => hook('save-hook',{hook_event_name:'Stop',turn_id:turn,
+    transcript_path:file,stop_hook_active:false,...fields});
+  const submit = (fields={}) => hook('prompt-hook',{hook_event_name:'UserPromptSubmit',prompt:'下一条要求',...fields});
+  const log = (message,id=turn) => fs.writeFileSync(file,[
+    {type:'event_msg',payload:{type:'task_started',turn_id:id}},
+    {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:message}]}},
+  ].map(row=>JSON.stringify(row)+'\n').join(''));
+  const untouched = read(record);
+  assert.deepEqual(submit(),{});
+  assert.deepEqual(stop(),missedSaveNotice);
+  log('不要记录本轮');
+  assert.deepEqual(stop(),{});
+  log('只讨论问题，本轮不留档');
+  assert.deepEqual(stop(),{});
+  log('wrong turn',next);
+  assert.deepEqual(stop(),missedSaveNotice);
+  assert.equal(read(record),untouched);
+
+  log('private question');
+  const lock = path.join(path.dirname(record),'write.lock');
+  fs.writeFileSync(lock,process.pid+'@'+hostname());
+  assert.deepEqual(stop(),missedSaveNotice);
+  assert.equal(read(record),untouched);
+  assert.equal(read(lock),process.pid+'@'+hostname());
+  fs.unlinkSync(lock);
+  assert.deepEqual(stop(),missedSaveNotice);
+  const queued = read(record);
+  assert.deepEqual(JSON.parse(queued),{...JSON.parse(untouched),pendingTurn:turn});
+  assert.equal(local(...capture).pendingTurn,turn);
+  assert.equal(read(created.file),initial);
+  assert.deepEqual(stop(),missedSaveNotice);
+  assert.deepEqual(hook('lifecycle-hook',{hook_event_name:'SessionEnd'}),{});
+  for (const prompt of ['$sp-view 1','/sp-list','整理所有会话','本轮不留档','只读','Do not save this','Show progress for 1','']) {
+    assert.deepEqual(submit({prompt}),{});
+  }
+  for (const changes of [{permission_mode:'plan'},{agent_id:'sub'},{session_id:'other'},
+      {cwd:home},{hook_event_name:'Stop'}]) {
+    assert.deepEqual(submit(changes),{});
+  }
+  const hint = submit();
+  assert.deepEqual(Object.keys(hint),['hookSpecificOutput']);
+  const {hookEventName,additionalContext} = hint.hookSpecificOutput;
+  assert.equal(hookEventName,'UserPromptSubmit');
+  assert.match(additionalContext,/capture current session.*--app-turn.*--through/);
+  assert.doesNotMatch(JSON.stringify(hint),/private|下一条要求|decision|reason/i);
+  assert.deepEqual(submit(),hint);
+  assert.equal(read(record),queued);
+  execute(project,[entry,...capture,'--rev','stale','--summary','no'],{thread,error:/进度已被其他会话更新/});
+  assert.equal(read(record),queued);
+  log('later private question',next);
+  assert.deepEqual(stop({turn_id:next}),missedSaveNotice);
+  log('late delivery of the earlier turn');
+  assert.deepEqual(stop(),missedSaveNotice);
+  assert.equal(jsonFile(record).pendingTurn,next);
+  const partial = local(...capture,'--rev',created.rev,'--summary','partial');
+  assert.equal(partial.pendingTurn,next);
+  const old = local(...capture,'--rev',partial.rev,'--unchanged','--app-turn',thread+'/'+turn);
+  assert.equal(old.pendingTurn,next);
+  const latest = '01234567-0033-7000-8000-000000000003';
+  const done = local(...capture,'--rev',old.rev,'--summary','recovered','--app-turn',thread+'/'+latest);
+  assert.equal(done.pendingTurn,undefined);
+  assert.equal(done.appTurn,latest);
+  assert.deepEqual(submit(),{});
+  assert.deepEqual(stop(),{});
+  assert.equal(jsonFile(record).pendingTurn,undefined);
+});
+
+test('Codex clears a missed turn only when the acknowledged history covers it', t => {
+  const items = [{id:'1',turnId:'first',type:'agentMessage',text:'previous'}];
+  const {dir,current,readPage,initial,refresh} = historyFixture(t,items);
+  const record = path.join(dir,'.scratch/progress/.sessions/1.json');
+  fs.writeFileSync(record,JSON.stringify({...jsonFile(record),pendingTurn:'missing'}));
+  const early = readPage();
+  items.push({id:'2',turnId:'missing',type:'agentMessage',text:'missed'},
+    {id:'3',turnId:'next',type:'userMessage',content:[{type:'text',text:'now'}]});
+  refresh();
+  const first = current(...capture,'--rev',initial.rev,'--unchanged','--through',early.through);
+  assert.equal(first.pendingTurn,'missing');
+  const other = openThread(dir,'other','resume',1);
+  assert.equal(other.pendingTurn,undefined);
+  const changed = openThread(dir,'other',...capture,'--rev',other.rev,'--summary','other chat');
+  assert.equal(current(...capture).pendingTurn,'missing');
+  const page = readPage();
+  assert.match(page.excerpt,/missed/);
+  const done = current(...capture,'--rev',changed.rev,'--unchanged','--through',page.through);
+  assert.equal(done.pendingTurn,undefined);
+  assert.equal(jsonFile(record).history.turnId,'next');
+});
+
+test('Codex stays silent before compaction and only warns at Stop for a missed save', t => {
   const dir = fixture(t);
   install(dir);
   const id = 'chat';
@@ -3326,11 +3453,7 @@ test('Codex stays silent before compaction and retries a missed save only at Sto
   const pre = {hook_event_name:'PreCompact',trigger:'auto'};
   assert.deepEqual(check(pre),{});
   assert.deepEqual(check({...pre,trigger:'manual'}),{});
-  const retry = check();
-  assert.equal(retry.decision,'block');
-  assert.match(retry.reason,/read-only/);
-  assert.match(retry.reason,/--history/);
-  assert.match(retry.reason,/capture current session/);
+  assert.deepEqual(check(),missedSaveNotice);
   assert.equal(read(created.file),original);
   for (const skip of [{stop_hook_active:true},{permission_mode:'plan'},{turn_id:'other'},
     {agent_id:'sub'},{session_id:'other'},{cwd:tmpdir()},{...pre,trigger:'unknown'},{hook_event_name:'PostCompact'}]) {
@@ -3340,11 +3463,11 @@ test('Codex stays silent before compaction and retries a missed save only at Sto
   assert.deepEqual(check(),{});
   assert.deepEqual(check(pre),{});
   fs.writeFileSync(adapter,JSON.stringify([{id,turn:{...turn,startedAt:now+20}}]));
-  assert.deepEqual(check(),retry);
+  assert.deepEqual(check(),missedSaveNotice);
   fs.writeFileSync(adapter,JSON.stringify([{id,turn}]));
   const sub = openThread(dir,'other','resume',1);
   openThread(dir,'other',...capture,'--rev',sub.rev,'--summary','someone else');
-  assert.deepEqual(check(),retry);
+  assert.deepEqual(check(),missedSaveNotice);
   assert.equal(saved.file,sub.file);
   fs.writeFileSync(adapter,'[]');
   assert.deepEqual(check(),{});
@@ -3381,13 +3504,13 @@ test('Codex Stop skips verified read-only turns without changing progress or sil
   // Disable the background lifecycle worker for the unrelated normal-turn checks.
   const config=path.join(project,'.agents/session-progress.json');
   fs.renameSync(config,config+'.fixture');
-  assert.equal(check({transcript_path:path.join(folder,'wrong.jsonl')}).decision,'block');
+  assert.deepEqual(check({transcript_path:path.join(folder,'wrong.jsonl')}),missedSaveNotice);
   for(const prompt of ['只读代码，记录结论','解释 $sp-view 的用法','修改代码','Show progress for 1 and fix the bug']){
     log(user('/sp-list'),start,user(prompt));
-    assert.equal(check().decision,'block');
+    assert.deepEqual(check(),missedSaveNotice);
   }
   log({...start,payload:{...start.payload,turn_id:'other'}},user('/sp-view'));
-  assert.equal(check().decision,'block');
+  assert.deepEqual(check(),missedSaveNotice);
   assert.equal(read(saved.file),before);
 });
 
@@ -3410,7 +3533,7 @@ test('native Codex turn timestamps catch missed saves within one second without 
   }
   assert.deepEqual(check(start),{});
   assert.deepEqual(check(start+10),{});
-  assert.equal(check(start+11).decision,'block');
+  assert.deepEqual(check(start+11),missedSaveNotice);
   assert.deepEqual(check(Date.now()+60000),{});
 });
 

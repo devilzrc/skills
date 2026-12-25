@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-export const version = '0.1.23';
+export const version = '0.1.25';
 
 // Local previews predate 0.1.0 despite their higher numbers. Some lack version metadata.
 const legacy = {

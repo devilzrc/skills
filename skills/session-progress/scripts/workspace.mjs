@@ -69,14 +69,14 @@ function recoverLock(file) {
   return false;
 }
 
-export async function withFileLock(file, action) {
+export async function withFileLock(file, action, retries = 80) {
   const owner = process.pid + '@' + hostname();
   for (let n = 0; ; n++) {
     try {
       fs.writeFileSync(file, owner, { flag: 'wx', mode: 0o600 });
       break;
     } catch (error) {
-      if (error.code !== 'EEXIST' || n >= 80) {
+      if (error.code !== 'EEXIST' || n >= retries) {
         throw new Error('进度目录无法加锁，请检查权限或占用进程。' + file + ' ' + error.code);
       }
       if (n % 10 !== 0 || !recoverLock(file)) {
