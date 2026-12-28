@@ -1,6 +1,21 @@
 # 归档、回收与重新编号
 
-从[主流程](../SKILL.md#首次接手)进入。沿用[当前工作目录和客户端标识](../SKILL.md#运行环境)。查看全程只读。不要代用户归档或删除聊天、清理进度。
+从[主流程](../SKILL.md#首次接手)进入。沿用[当前工作目录和客户端标识](../SKILL.md#运行环境)。查看全程只读。只在下述续接流程自动归档，不删除聊天或清理进度。
+
+## 续接后自动归档
+
+仅限已安装的本地 Codex。新建 `[8-3]` 后先读完最新进度，完成必要复核并确认新标题，随即检查同一工作副本的 `[8]`、`[8-1]`、`[8-2]`。跳过正在运行、存在漏存、已归档、已删除或无法核实的聊天。只归档聊天，保留编号、进度和证据。安装升级、重复续接原绑定、回收恢复、查看、补录和 Antigravity 均不触发。
+
+**桌面端**只处理本次标题回读、正常保存或 `--finish-review` 刚返回的 `archiveCandidates`。每项包含 `session` 和 `threadId`。在处理续接消息里的后续要求前立即执行，不从历史消息重放。用户要求保留、工具不可用或确认失败时跳过，继续当前任务。
+
+1. 用 `list_threads(mode:"history", source:"codex", hostId:"local", archived:false)`，按 `nextCursor` 翻页，只取候选中确实在未归档列表的 ID。当前聊天须保持未归档。
+2. 逐条操作前，用 `read_thread` 核对当前会话和该目标。目标只取最新一轮元数据，传 `turnLimit:1, itemLimit:1, maxOutputCharsPerItem:0, includeTurns:true, includeOutputs:false`。两者均按[桌面端元数据规则](../SKILL.md#codex-桌面端)去掉正文。仅在列表验证且没有相反标记时，给目标的 `thread` 填 `archived:false`。
+3. 执行 `--codex-app archive-check --rev 与候选一同返回的rev`。标准输入为当前会话的 `{thread,page,turns}`，另加顶层 `target` 字段，值为目标的 `{thread,turns}`。仅当返回的 `archiveTarget` 与候选的编号、原生 ID 完全一致时，立即用 `set_thread_archived(source:"codex", hostId:"local", threadId:目标ID, archived:true)` 归档。必须显式指定目标 ID。返回 null、身份或状态改变时跳过。
+4. 用 `list_threads` 的同一历史范围改传 `archived:true`，按 ID 回读确认。回读失败或调用异常时说明未确认的编号，不重放写入，不影响其他候选和新会话。不要重做保存、移动资料或直接改客户端数据库。
+
+**其他本地 Codex** 收到 `confirmResume:true`，读完进度并完成必要复核后，在新会话执行 `confirm-resume --rev 最新rev`，脚本通过 App Server 检查并归档。`autoArchive.archived` 是已确认的编号，`skipped` 为跳过项，`unverified` 为未确认项。下次新续接会重新检查旧会话。
+
+归档确认不写摘要或推进历史位置。交接时尚未取得候选的续接，在首次带回查位置的有效保存或完成复核时仍可触发。已处理的续接不重复执行。遇到 `archiveWarning` 或未确认项时简要说明，继续正常回查和保存。
 
 ## 归档与回收
 

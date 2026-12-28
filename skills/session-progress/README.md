@@ -14,6 +14,8 @@ Session Progress 把任务的**关键信息**写入本地 `progress.md`，减少
 
 换会话后可以**按任务号续接**。在同一项目里发送 `继续1`，助手会先读取任务 1 的最新进度。按需加载上下文还能减少[提示词缓存](https://developers.openai.com/api/docs/guides/prompt-caching)失效后的重复输入开销。
 
+Codex 新会话读完进度并确认标题后，会在开始后续工作前[自动归档](../../docs/session-progress.md#codex-续接时自动归档)同一任务中已保存且空闲的旧聊天。只想这次跳过归档时，发送 `继续1，保留旧会话`。
+
 ## 只安装 Session Progress
 
 把下面的提示词发给能访问 GitHub 并运行本地命令的助手。
@@ -37,4 +39,4 @@ node scripts/install.mjs
 
 再在同一项目新开会话，发送 `继续1，我允许改代码了吗？`，把 `1` 换成刚才的任务号。助手应能读回“等我确认再改代码”这条约束。
 
-[快捷命令](../../docs/session-progress.md#快捷命令) · [功能对照](../../docs/session-progress.md#当前支持的功能) · [更新](../../docs/session-progress.md#从旧版本升级) · [卸载](../../docs/session-progress.md#卸载)
+[快捷命令](../../docs/session-progress.md#快捷命令) · [功能对照](../../docs/session-progress.md#当前支持的功能) · [升级](../../docs/session-progress.md#从旧版本升级) · [卸载](../../docs/session-progress.md#卸载)

@@ -14,6 +14,8 @@ When a key fact changes, you can [review its previous wording and the reason for
 
 To **resume by task number**, send `Resume 1` in a new chat in the same project. The agent reads the latest checkpoint for task 1 before continuing. Loading only the context you need can also reduce repeated input costs when the [prompt cache](https://developers.openai.com/api/docs/guides/prompt-caching) expires.
 
+Once the new Codex chat reads the checkpoint and verifies its title, it [automatically archives](../../docs/session-progress.en.md#automatic-archiving-on-resume-in-codex) older idle chats for the same task before starting follow-up work. Their latest turns must be saved. To keep them open this time, say `Resume 1 and keep older chats open`.
+
 ## Install Session Progress only
 
 Send this prompt to an agent that can access GitHub and run local commands.

@@ -2595,6 +2595,219 @@ test('desktop tools enroll a fresh Codex thread, confirm its title and save inde
   assert.equal(fs.existsSync(sentinel),false);
 });
 
+function desktopContinuation(t) {
+  const {thread,turn,snapshot,invoke,local,project,uuid,since} = desktopFixture(t);
+  const sessions = path.join(project,'.scratch/progress/.sessions');
+  const sync = task => {
+    thread.title = task.title;
+    return json(invoke([...capture,'--rev',task.rev,'--sync-title']));
+  };
+  const resume = (number, source = 1, ...options) => {
+    thread.id = uuid(since + 2 * number);
+    thread.title = 'Continue';
+    turn.id = uuid(since + 2 * number + 1);
+    return json(invoke(['resume',source,...options]));
+  };
+  const save = (task, change) => json(local([...capture,'--rev',task.rev,change ? '--patch' : '--unchanged',
+    '--app-turn',thread.id+'/'+turn.id], {input:change && JSON.stringify(change)}));
+  const prior = () => ({
+    thread:{...thread,archived:false,status:{type:'idle'}},
+    turns:[{...turn,status:'completed',completedAt:Date.now()}],
+  });
+  const check = (task,target) => json(invoke(['archive-check','--rev',task.rev],
+    {data:{...snapshot,target}})).archiveTarget;
+  const start = sync(json(invoke(['start','--auto','Example'])));
+  const root = save(start,{summary:'Original',add:{rule:'before'}});
+  assert.equal(root.archiveCandidates,undefined);
+  return {thread,turn,invoke,local,sessions,sync,resume,save,prior,check,uuid,since};
+}
+
+test('desktop archive after resume includes all older chats at verified title readback before the first save', t => {
+  const {thread,turn,invoke,local,sync,resume,save,prior,check} = desktopContinuation(t);
+  const older = [];
+  for (let number = 1; number <= 3; number++) {
+    older.push(prior());
+    const next = resume(number, number === 3 ? '1-1' : '1');
+    assert.equal(next.archiveCandidates,undefined);
+    assert.equal(check(next,older[0]),null);
+    const original = read(next.file);
+    const pending = json(invoke([...capture,'--rev',next.rev,'--sync-title']));
+    assert.equal(pending.titlePending,true);
+    assert.equal(pending.archiveCandidates,undefined);
+    const confirmed = sync(next);
+    assert.equal(confirmed.titlePending,false);
+    assert.equal(confirmed.rev,next.rev);
+    assert.equal(confirmed.appTurn,undefined);
+    assert.equal(read(next.file),original);
+    const expected = older.map(({thread},n) => ({session:n ? '1-'+n : 1,threadId:thread.id}));
+    assert.deepEqual(confirmed.archiveCandidates,expected);
+    assert.deepEqual(older.map(target => check(confirmed,target)),expected);
+    assert.equal(check(confirmed,prior()),null);
+    assert.equal(sync(confirmed).archiveCandidates,undefined);
+    assert.equal(json(invoke(['resume','1'])).session,next.session);
+    assert.equal(json(local(capture)).archiveCandidates,undefined);
+    local([...capture,'--rev','stale','--unchanged','--app-turn',thread.id+'/'+turn.id],{error:/更新/});
+    const saved = save(confirmed);
+    assert.equal(saved.archiveCandidates,undefined);
+    assert.equal(saved.appTurn,turn.id);
+    assert.equal(check(confirmed,older[0]),null);
+    assert.match(read(saved.file),/Original/);
+  }
+});
+
+test('desktop archive after resume respects a one-time opt-out and an existing installation without the resume flag', t => {
+  const {sessions,resume,sync,save,prior,check} = desktopContinuation(t);
+  const root = prior();
+  const kept = sync(resume(1,1,'--no-archive'));
+  assert.equal(kept.archiveCandidates,undefined);
+  assert.equal(check(kept,root),null);
+  assert.equal(save(kept).archiveCandidates,undefined);
+  const existing = resume(2);
+  const file = path.join(sessions,'1-2.json');
+  const before = jsonFile(file);
+  delete before.archiveOnSave;
+  fs.writeFileSync(file,JSON.stringify(before));
+  assert.equal(sync(existing).archiveCandidates,undefined);
+  assert.equal(save(existing).archiveCandidates,undefined);
+  const later = sync(resume(3));
+  assert.deepEqual(later.archiveCandidates.map(row => row.session),[1,'1-1','1-2']);
+});
+
+test('desktop archive after resume cannot act from a superseded continuation or a different task', t => {
+  const {thread,turn,invoke,sync,resume,save,prior,check,uuid,since} = desktopContinuation(t);
+  const root = prior();
+  const first = resume(1);
+  const stale = {thread:{...thread},turn:{...turn}};
+  const second = resume(2);
+  const latest = {thread:{...thread},turn:{...turn}};
+  Object.assign(thread,stale.thread);
+  Object.assign(turn,stale.turn);
+  assert.equal(sync(first).archiveCandidates,undefined);
+  const olderSave = save(first);
+  assert.equal(olderSave.archiveCandidates,undefined);
+  assert.equal(check(olderSave,root),null);
+  Object.assign(thread,latest.thread);
+  Object.assign(turn,latest.turn);
+  invoke([...capture,'--rev',second.rev,'--sync-title'],{error:/进度已更新/});
+  const current = sync({...second,rev:olderSave.rev});
+  assert.deepEqual(current.archiveCandidates.map(row=>row.session),[1,'1-1']);
+  latest.thread.title = current.title;
+  thread.id = uuid(since+20);
+  turn.id = uuid(since+21);
+  thread.title = 'Example';
+  const other = sync(json(invoke(['start','--auto','Example'])));
+  save(other,{summary:'Separate'});
+  const otherTarget = prior();
+  Object.assign(thread,latest.thread);
+  Object.assign(turn,latest.turn);
+  assert.equal(check(current,otherTarget),null);
+  assert.equal(check(current,root).session,1);
+});
+
+test('desktop archive after resume rechecks live identity, idle state, saved turn and pending work before each action', t => {
+  const {thread,turn,sessions,sync,resume,save,prior,check} = desktopContinuation(t);
+  const old = prior();
+  const pending = resume(1);
+  const unconfirmed = save(pending);
+  assert.equal(unconfirmed.archiveCandidates,undefined);
+  const saved = sync({...unconfirmed,title:pending.title});
+  assert.equal(check(saved,old).threadId,old.thread.id);
+  for (const fields of [
+    {archived:true},{archived:undefined},{status:{type:'active'}},{status:{}},{hostId:'another'},
+    {cwd:tmpdir()},{parentThreadId:thread.id},{agentId:'agent'},{ephemeral:true},
+    {source:{subAgent:{}}},{kind:'chatgpt'},{id:turn.id},{title:'[2] Conflict'},
+  ]) {
+    assert.equal(check(saved,{...old,thread:{...old.thread,...fields}}),null);
+  }
+  for (const fields of [{id:turn.id},{status:'inProgress'},{completedAt:null}]) {
+    assert.equal(check(saved,{...old,turns:[{...old.turns[0],...fields}]}),null);
+  }
+  assert.equal(check(saved,{...old,turns:[]}),null);
+  const file = path.join(sessions,'1.json');
+  const original = jsonFile(file);
+  for (const fields of [
+    {pendingTurn:old.turns[0].id},{codex:{deleted:true}},{appTurn:undefined},
+    {workspace:tmpdir()},{folder:'1-Other'},{threadId:thread.id},
+  ]) {
+    fs.writeFileSync(file,JSON.stringify({...original,...fields}));
+    assert.equal(check(saved,old),null);
+  }
+  fs.writeFileSync(file,JSON.stringify(original));
+  assert.equal(check(saved,{...old,thread:{...old.thread,status:{type:'notLoaded'}}}).session,1);
+  fs.writeFileSync(path.join(sessions,'1-last'),'2');
+  assert.equal(check(saved,old),null);
+});
+
+test('desktop archive after resume falls back to the reviewed save without verified live turn metadata', t => {
+  const {thread,invoke,sessions,local,sync,resume,save,prior,check} = desktopContinuation(t);
+  const root = prior();
+  save(sync(resume(1)));
+  const file = path.join(sessions,'1-1.json');
+  const waiting = JSON.stringify({...jsonFile(file),pendingTurn:prior().turns[0].id});
+  fs.writeFileSync(file,waiting);
+  const resumed = resume(2);
+  thread.title = resumed.title;
+  const next = json(invoke([...capture,'--rev',resumed.rev,'--sync-title'],{data:{thread,turns:[]}}));
+  assert.equal(next.titlePending,false);
+  assert.equal(next.archiveCandidates,undefined);
+  const noCursor = json(local([...capture,'--unchanged','--rev',next.rev]));
+  assert.equal(noCursor.archiveCandidates,undefined);
+  const pending = save(noCursor,{summary:'New',replace:{rule:{text:'after',reason:'Revised'}}});
+  assert.equal(pending.reviewPending,true);
+  assert.equal(pending.archiveCandidates,undefined);
+  assert.equal(check(pending,root),null);
+  const details = json(local([...capture,'--review-facts']));
+  const done = json(local([...capture,'--finish-review',details.token,'--rev',details.rev],
+    {input:JSON.stringify({accept:['rule']})}));
+  assert.deepEqual(done.archiveCandidates,[{session:1,threadId:root.thread.id}]);
+  assert.equal(check(done,root).session,1);
+  assert.equal(read(file),waiting);
+});
+
+test('desktop archive after resume requires an intact checkpoint for this task and leaves the turn unsaved', t => {
+  const {local,sync,resume,prior,check,sessions,turn} = desktopContinuation(t);
+  const old = prior();
+  const next = resume(1);
+  const original = read(next.file);
+  for (const damaged of [
+    original.replace('任务 1 ·','任务 2 ·'),
+    original.replace('<!-- session-progress:current -->',''),
+    original.slice(0,original.indexOf('Original')),
+  ]) {
+    fs.writeFileSync(next.file,damaged);
+    const invalid = sync(json(local(capture)));
+    assert.equal(invalid.archiveCandidates,undefined);
+    assert.equal(check(invalid,old),null);
+  }
+  fs.writeFileSync(next.file,original);
+  const ready = sync(next);
+  assert.equal(check(ready,old).session,1);
+  const record = jsonFile(path.join(sessions,'1-1.json'));
+  assert.equal(record.archiveTurn,turn.id);
+  assert.equal(record.appTurn,undefined);
+  assert.equal(record.history,undefined);
+  assert.equal(read(next.file),original);
+});
+
+test('desktop archive after resume waits for inherited fact review and binds the check to the live turn', t => {
+  const {turn,local,sync,resume,save,prior,check,uuid,since} = desktopContinuation(t);
+  const original = json(local(capture));
+  const pending = save(original,{summary:'Updated',replace:{rule:{text:'after',reason:'Confirmed'}}});
+  assert.equal(pending.reviewPending,true);
+  const previous = prior();
+  const confirmed = sync(resume(1));
+  assert.equal(confirmed.archiveCandidates,undefined);
+  const report = json(local([...capture,'--review-facts']));
+  const done = json(local([...capture,'--finish-review',report.token,'--rev',report.rev],
+    {input:JSON.stringify({accept:['rule']})}));
+  assert.equal(done.appTurn,undefined);
+  const ready = sync(done);
+  assert.equal(check(ready,previous).session,1);
+  turn.id = uuid(since+20);
+  assert.equal(check(ready,previous),null);
+  assert.equal(json(local(capture)).appTurn,undefined);
+});
+
 test('desktop verification rejects unverifiable, old, nested and foreign threads before writing', t => {
   const {thread,turn,snapshot,invoke,project,uuid,since} = desktopFixture(t);
   const start = ['start','--auto','Test'];
@@ -3200,12 +3413,123 @@ function batchFixture(dir, rows) {
     "  async archive(id){",
     "    const rows=load(); const row=find(rows,id);",
     "    if(row.restoreFailure){throw Error('test archive failure');}",
+    "    if(row.ignoreArchive){return;}",
     "    row.archived=true; save(rows);",
     "  }",
     "};}",
   ].join('\n'));
   return file;
 }
+
+test('CLI archive after resume confirms the loaded revision before work without acknowledging any history', t => {
+  const dir = fixture(t);
+  install(dir);
+  const rows = [1,2].map(n => ({
+    id:'01234567-0000-7000-8000-00000000000'+n, name:'Task', status:'active',
+    messages:['Begin'], turn:{id:'first',status:'inProgress',completedAt:null},
+  }));
+  const file = batchFixture(dir,rows);
+  const current = (n,...args) => openThread(dir,rows[n].id,...args);
+  const first = current(0,'start','Task');
+  const page = current(0,...capture,'--history');
+  current(0,...capture,'--rev',first.rev,'--summary','Ready','--through',page.through);
+  const state = jsonFile(file);
+  state[0].status = 'idle';
+  state[0].turn = {id:'first',status:'completed',completedAt:123};
+  fs.writeFileSync(file,JSON.stringify(state));
+  const next = current(1,'resume',1);
+  const snapshot = read(next.file);
+  assert.equal(next.confirmResume,true);
+  run(dir,[entry,'confirm-resume','--rev','outdated'],{thread:rows[1].id,error:/进度已更新/});
+  assert.equal(jsonFile(file)[0].archived,undefined);
+  const confirmed = current(1,'confirm-resume','--rev',next.rev);
+  assert.deepEqual(confirmed.autoArchive.archived,[1]);
+  assert.equal(jsonFile(file)[0].archived,true);
+  assert.equal(read(next.file),snapshot);
+  assert.equal(confirmed.rev,next.rev);
+  assert.equal(jsonFile(path.join(dir,'.scratch/progress/.sessions/1-1.json')).history,undefined);
+  const reviewed = current(1,...capture,'--history');
+  assert.match(reviewed.excerpt,/Begin/);
+  assert.equal(current(1,...capture,'--rev',next.rev,'--unchanged','--through',reviewed.through).autoArchive,undefined);
+});
+
+test('CLI archive after resume uses the verified history cursor once and keeps a manually restored chat open', t => {
+  const dir = fixture(t);
+  install(dir);
+  const rows = [1,2].map(n => ({
+    id:'01234567-0000-7000-8000-00000000000'+n, name:'Task', status:'active',
+    messages:['First'], turn:{id:'first',status:'inProgress',completedAt:null},
+  }));
+  const file = batchFixture(dir,rows);
+  const current = (n,...args) => openThread(dir,rows[n].id,...args);
+  const save = (n,task) => {
+    const page = current(n,...capture,'--history');
+    return current(n,...capture,'--rev',task.rev,'--summary','Saved','--through',page.through);
+  };
+  const first = save(0,current(0,'start','Task'));
+  const state = jsonFile(file);
+  state[0].status = 'idle';
+  state[0].turn = {id:'first',status:'completed',completedAt:123};
+  fs.writeFileSync(file,JSON.stringify(state));
+  const next = current(1,'resume',1);
+  assert.equal(next.session,'1-1');
+  const saved = save(1,next);
+  assert.equal(saved.file,first.file);
+  assert.deepEqual(saved.autoArchive,{archived:[1],skipped:[],unverified:[]});
+  const restored = jsonFile(file);
+  assert.equal(restored[0].archived,true);
+  restored[0].archived = false;
+  restored[1].messages.push('More');
+  fs.writeFileSync(file,JSON.stringify(restored));
+  assert.equal(save(1,saved).autoArchive,undefined);
+  assert.equal(jsonFile(file)[0].archived,false);
+});
+
+test('CLI archive after resume verifies each old chat and leaves the save intact on partial failure', t => {
+  const dir = fixture(t);
+  install(dir);
+  const rows = Array.from({length:10},(_,n) => ({
+    id:'01234567-0000-7000-8000-00000000000'+n, name:'Task',status:'idle',
+    items:[{type:'userMessage',id:'item',turnId:'turn-'+n,content:[{type:'text',text:'Request'}]}],
+    turn:{id:'turn-'+n,status:'completed',completedAt:123},
+  }));
+  const file = batchFixture(dir,rows);
+  const current = (n,...args) => openThread(dir,rows[n].id,...args);
+  const save = (n,task) => {
+    const history = current(n,...capture,'--history');
+    return current(n,...capture,'--rev',task.rev,'--summary','Saved '+n,'--through',history.through);
+  };
+  // Earlier saves came from Desktop. No real client is involved.
+  for (let n = 0; n < rows.length-1; n++) {
+    const task = n ? current(n,'resume',1) : current(n,'start','Task');
+    const turn = '01234567-0000-7000-9000-00000000000'+n;
+    current(n,...capture,'--rev',task.rev,'--summary','Old','--app-turn',rows[n].id+'/'+turn);
+    rows[n].turn.id = turn;
+    rows[n].name = task.title;
+  }
+  rows[1].status = 'active';
+  rows[2].turn.id = 'new-unsaved';
+  rows[3].archived = true;
+  rows[4].restoreFailure = true;
+  rows[5].parentThreadId = rows[3].id;
+  rows[6].turn.completedAt = null;
+  rows[7].status = 'notLoaded';
+  rows[8].ignoreArchive = true;
+  rows[9].status = 'active';
+  Object.assign(rows[9].turn,{status:'inProgress',completedAt:null});
+  fs.writeFileSync(file,JSON.stringify(rows));
+  const next = current(9,'resume','1-2');
+  assert.equal(next.session,'1-9');
+  assert.deepEqual(jsonFile(file).filter(r=>r.archived).map(r=>r.id),[rows[3].id]);
+  const saved = save(9,next);
+  assert.deepEqual(saved.autoArchive.archived,[1,'1-7']);
+  assert.deepEqual(saved.autoArchive.unverified,['1-4','1-8']);
+  assert.deepEqual(jsonFile(file).filter(r=>r.archived).map(r=>r.id),[rows[0].id,rows[3].id,rows[7].id]);
+  assert.equal(saved.archived,false);
+  assert.match(read(saved.file),/Saved 9/);
+  assert.equal(current(9,...capture).rev,saved.rev);
+  assert.equal(read(path.join(dir,'reads.txt')),rows[9].id+'\n'+rows[9].id+'\n');
+});
 
 function batchRead(dir, rows, ...extra) {
   return json(progress(dir, ...bulk, ...extra, ...rows.flatMap(row => ['--read', row.key])));

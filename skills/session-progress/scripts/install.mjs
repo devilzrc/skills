@@ -397,6 +397,7 @@ async function main() {
   const files = new Map(['SKILL.md', 'scripts/progress.mjs', 'scripts/install.mjs', 'scripts/install-hook.mjs', 'scripts/renumber.mjs',
     'scripts/antigravity.mjs', 'scripts/codex.mjs', 'scripts/checkpoint.mjs', 'scripts/history.mjs', 'scripts/capture-all.mjs', 'scripts/version.mjs', 'scripts/install-toml.mjs', 'references/capture-all.md',
     'scripts/rename.mjs', 'scripts/shortcuts.mjs', 'scripts/workspace.mjs', 'scripts/lifecycle.mjs', 'scripts/recycle.mjs',
+    'scripts/archive.mjs',
     'scripts/launcher.mjs', 'scripts/node-runtime.cjs', 'scripts/run.ps1', 'scripts/run.sh',
     'references/checkpoints.md', 'references/shortcuts.md', 'references/session-management.md', 'agents/openai.yaml'].map(
     name => [name, fs.readFileSync(path.join(source, name))]));

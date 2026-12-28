@@ -89,9 +89,26 @@ export function pendingReview(body, hash) {
   return { file, previousRev, length:Number(length), digest, current };
 }
 
+const summaryHeading = /^\n## (当前进度|Current progress)\n\n/;
+
 function summaryOf(body) {
   const section = body.split(boundary)[1];
-  return section === undefined ? null : section.replace(/^\n## (当前进度|Current progress)\n\n/, '');
+  return section === undefined ? null : section.replace(summaryHeading, '');
+}
+
+// Before the new chat has saved, validate the inherited snapshot without rewriting it.
+export function hasResumeCheckpoint(text, task) {
+  const stamp = text.split('\n', 3)[2]?.match(/^任务 (\d+) · 上次保存于会话 \d+(?:-\d+)? · (.+)$/);
+  if (!stamp || stamp[1] !== String(task) || !Number.isFinite(Date.parse(stamp[2]))) {
+    return false;
+  }
+  const body = bodyOf(text);
+  readRecords(body);
+  const section = body.split(boundary)[1];
+  if (section === undefined) {
+    return Boolean(body.trim());
+  }
+  return summaryHeading.test(section) && Boolean(section.replace(summaryHeading, '').trim());
 }
 
 export function compareFacts(previous, current) {

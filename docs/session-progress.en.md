@@ -14,7 +14,7 @@ Session Progress keeps [key facts and their history](#key-facts-and-history) loc
 ## Contents
 
 - **Get started**　[Install](#installation) · [Check setup](#after-installation) · [Shortcuts](#shortcuts) · [Numbers](#example-of-resuming-by-number) · [Compare clients](#supported-features)
-- **Manage chats**　[Rename](#rename-a-chat-and-sync-progress) · [Archive and recover](#archiving-restoring-and-deleting-chats) · [Bulk capture](#capture-all-sessions) · [Renumber](#renumber-sessions) · [History](#checkpoints-and-history)
+- **Manage chats**　[Rename](#rename-a-chat-and-sync-progress) · [Archive on resume](#automatic-archiving-on-resume-in-codex) · [Archive and recover](#archiving-restoring-and-deleting-chats) · [Bulk capture](#capture-all-sessions) · [Renumber](#renumber-sessions) · [History](#checkpoints-and-history)
 - **Maintenance**　[Terminal](#terminal-commands) · [Shared numbering](#multiple-checkouts) · [Upgrade](#upgrading-from-an-earlier-version) · [Storage and removal](#local-data-and-removal) · [Development](#development)
 
 ## Installation
@@ -169,6 +169,7 @@ Only `sp-list` offers **Recycled**. These checkpoints already exist. Find them b
 - In each new chat, keep saying **`Resume 1`**. `Resume 2` looks for a different task. To switch tasks, open another chat.
 - `Resume 1-1` also reads the latest checkpoint for task 1. For an older version, check [`history/`](#key-facts-and-history).
 - Resuming the same task in a bound chat keeps its number. Without a native chat ID, keep the full session number. Repeated resumes can allocate extra suffixes.
+- Codex [archives older chats](#automatic-archiving-on-resume-in-codex) by default. Say `Resume 1 and keep older chats open` to skip archiving this time.
 
 ### Which chats are tracked
 
@@ -192,6 +193,7 @@ Both clients support [shortcuts](#shortcuts), automatic enrollment, per-turn sav
 | Capture in bulk and sync selected titles | ✅ | [Title sync needs the native conversation service](#capture-all-sessions) |
 | Read tool inputs, results and diffs on demand | ✅ | ❌ |
 | Prompt the agent to reload progress after compaction | ✅ | ❌ |
+| Automatically archive older chats for the same task after resuming in a new chat | ✅ | ❌ |
 | Recycle after confirmed deletion of all linked chats | ✅ | ❌ |
 | Renumber tasks and sync chat titles | ✅ | ❌ |
 
@@ -236,6 +238,24 @@ For a global installation with Node.js on PATH, merge the following Windows exam
 ```
 
 On macOS and Linux use `node "$HOME/.agents/skills/session-progress/scripts/progress.mjs" ag-status`. The command also works for a [terminal window title](https://antigravity.google/docs/cli/title/). It prints the bound CLI number and title, leaves untracked chats blank and never renames chats.
+
+### Automatic archiving on resume in Codex
+
+With Session Progress installed in local Codex, the agent reads the checkpoint, completes any pending fact review and verifies the new chat's title. It **archives eligible older chats before starting the follow-up work in your message**. Only the newest continuation can do this, and only for the same task in the same checkout.
+
+Suppose you start with task `[1]` and open three new chats in succession.
+
+| Send in a new chat | New number | What happens to older chats |
+| --- | --- | --- |
+| `Resume 1` | `[1-1]` | The agent checks `[1]` |
+| `Resume 1 and keep older chats open` | `[1-2]` | Skips archiving this time. Archived chats stay archived |
+| `Resume 1 and investigate the export failure` | `[1-3]` | The agent checks `[1]`, `[1-1]` and `[1-2]` before investigating the export |
+
+**Still see an older chat in the sidebar?** Only verified idle chats with their latest turn saved qualify. Chats stay open if they are active, have a [pending save](#deferred-saves-in-codex) or have an unknown status. Archived and deleted chats are skipped. The agent checks again the next time you resume in a new chat. Repeating `Resume 1` in the current chat does not repeat the archive operation.
+
+Archiving preserves chat numbers and checkpoints. You can restore older chats in the client. The agent still reviews and saves the new turn before replying. If the checkpoint or title could not be verified during handoff, the first verified save or completed fact review can still trigger archiving. An archive failure leaves the continuation intact. Installing, updating or viewing progress does not trigger archiving.
+
+On Desktop the agent checks candidates, calls `set_thread_archived` and verifies the result. On other local Codex clients, if `resume` returns `confirmResume:true`, the agent reads the checkpoint and runs `confirm-resume --rev LATEST_REV`. The script option to skip archiving once is `resume 1 --no-archive`. See the [archive procedure](../skills/session-progress/references/session-management.md#续接后自动归档).
 
 ### Archiving, restoring and deleting chats
 

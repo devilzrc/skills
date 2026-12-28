@@ -5,7 +5,8 @@ import { version } from './version.mjs';
 
 function metadata(thread) {
   const { id, name, cwd, createdAt, updatedAt, source, status, parentThreadId, ephemeral } = thread;
-  return { id, name, cwd, createdAt, updatedAt, source, status: status?.type, parentThreadId, ephemeral, path:thread.path };
+  return { id, name, cwd, createdAt, updatedAt, source, status: status?.type, parentThreadId, ephemeral,
+    agentId:thread.agentId, path:thread.path };
 }
 
 // Fetch turn headers first. A saved item can be followed by more items in that same turn.

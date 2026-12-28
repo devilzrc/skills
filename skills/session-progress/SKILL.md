@@ -32,6 +32,8 @@ description: "For 继续1 or resume 1 with a follow-up, load the checkpoint befo
 
 **建档或续接成功后**，按客户端规则核对标题。新建立即保存目标和约束。续接先读最新快照，核对工作副本、版本及在途改动。`task` 是固定任务号，`session` 是本次完整编号。`[1]`、`[1-1]` 和 `[1-2]` 共用最新进度，保存与证据目录用本次返回的 session。
 
+**Codex 新续接先读完整进度、完成必要复核，再核实标题，立即[归档符合条件的旧聊天](references/session-management.md#续接后自动归档)，之后再处理后续任务。** 桌面端检查标题命令返回的 `archiveCandidates`。其他本地 Codex 在 `resume` 返回 `confirmResume:true` 时执行 `confirm-resume --rev 最新rev`。用户要求保留旧聊天时，`resume 编号` 末尾加 `--no-archive`。不要用提前保存代替续接确认。照常在回复前回查并保存本轮进度。
+
 ## 运行环境
 
 在目标项目根执行 `node "当前 Skill 目录/scripts/progress.mjs" 子命令`。从加载的 `SKILL.md` 定位脚本，优先使用已配置的根或最近的 Git 根。独立脚本访问共享进度时，`list`、`read`、`resume` 和 `capture current session` 沿用建档时的 `--hub 上级目录`。
@@ -53,10 +55,11 @@ description: "For 继续1 or resume 1 with a follow-up, load the checkpoint befo
 ## Codex 桌面端
 
 1. 用当前进程 `CODEX_THREAD_ID` 调用 `read_thread`，带 `includeTurns:true, turnLimit:2, includeOutputs:false`。核对 thread.id、kind=codex、hostId=local、当前主会话的 status.type=active 和工作副本。自动建档还须可信 startup 或客户端首轮证明，首屏仅有一个进行中的首轮且没有更多页。
-2. 只有 `start --auto`、`resume`（含 `--recycle KEY`）和标题命令加 `--codex-app` 前缀，例如 `--codex-app resume 1`。标准输入传本次 `read_thread` 元数据 JSON。保留 thread 的 id、kind、hostId、cwd、createdAt、status、title 及已有父级、来源、临时和归档标记，page 的 hasMore、nextCursor，turns 每轮的 id、status、completedAt。排除 preview、items 和正文。不可编造或使用粘贴的身份数据。
+2. 只有 `start --auto`、`resume`（含 `--recycle KEY`）、标题命令和 `archive-check` 加 `--codex-app` 前缀，例如 `--codex-app resume 1`。标准输入传本次 `read_thread` 元数据 JSON。保留 thread 的 id、kind、hostId、cwd、createdAt、status、title 及已有父级、代理、来源、临时和归档标记，page 的 hasMore、nextCursor，turns 每轮的 id、status、completedAt。排除 preview、items 和正文。不可编造或使用粘贴的身份数据。
 3. 建档、续接、首次补录或需同步标题时，用最新元数据执行 `--codex-app capture current session --rev 最新rev --sync-title`。指名改名时用 `--rename "新名称"` 替换 `--sync-title`。若 `titlePending:true`，核对原名和编号后对同一 threadId 调用 `set_thread_title`，传返回的完整 title。用 `read_thread` 回读。仅在 ID、工作副本、标题一致时，用新元数据重跑同一标题命令，确认 `titlePending:false` 并取新 rev。工具缺失、并发改名或回读失败时保留进度并报告，不覆盖。
 4. 回查用 `read_thread` 从最新轮次往前读，按 page.nextCursor 传 `cursor`，按各轮 nextItemCursor 传 `itemCursor`。首次读到最早记录，之后读到并包含上次 `appTurn` 整轮。按时间正序核对公开消息，按需核实工具结果，排除内部思考。
 5. 查绑定、整理和保存用普通 `capture current session`，不加 `--codex-app`，标准输入留给进度 JSON。完整回查后在保存命令末尾加 `--app-turn 线程ID/最新轮次ID`。
+6. 第 3 步标题回读返回 `archiveCandidates` 时，立即按[续接后自动归档](references/session-management.md#续接后自动归档)逐条核实并执行 `set_thread_archived`，回读确认。若还有 `reviewPending:true`，先复核完毕，再用新 rev 和最新元数据重跑 `--sync-title`。不要等到长任务结束。保存或完成复核返回候选时沿用相同步骤。
 
 ## Antigravity 会话身份
 
@@ -89,6 +92,7 @@ description: "For 继续1 or resume 1 with a follow-up, load the checkpoint befo
 - 首次填写或有变化时，用 `capture current session --rev 最新rev --patch`，按[关键记录规则](references/checkpoints.md)从 UTF-8 标准输入传 JSON。`reviewFacts:true` 时一并检查过期记录。无需更新时用 `--unchanged`。
 - 两种保存都按[增量回查](#增量回查)附对应位置。记录新 rev，冲突时重读合并。省略的键保留，替换或关闭须给理由。
 - 保存返回 `reviewPending:true` 时，回复前立即按[精简后复核](references/checkpoints.md#精简后复核)逐项对照并补回遗漏，使用复核后的新 rev。正常复核不打扰用户。
+- 处理保存或复核结果中的 `archiveCandidates` 时执行[桌面端归档步骤](references/session-management.md#续接后自动归档)。`autoArchive` 是脚本已处理的结果，不再执行。遇 `archiveWarning` 或 `unverified` 非空时简要说明，保留续接与保存结果。
 - 无长度上限。长材料按需放 `evidence/完整会话号/`、`scripts/` 或 `reports/`，正文留结论和定位。不存密钥、原始对话或大段日志。保存失败时说明未落盘并给出可复制的交接摘要，不修改权限。
 
 ## 修改会话名称

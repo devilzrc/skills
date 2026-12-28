@@ -14,6 +14,7 @@ import { antigravity, lastRequestTime, readAntigravityEvent, startupHint, syncAn
 import { launcherCommand, useLauncher } from './launcher.mjs';
 import { redact, reviewHistory } from './history.mjs';
 import { batchFile, captureAll, indexedThreads, inScope, listSessions, parseBatch } from './capture-all.mjs';
+import { prepareArchive, desktopTarget, archivePrevious } from './archive.mjs';
 
 const argv = process.argv.slice(2);
 const codexHooks = ['compact-hook','save-hook','prompt-hook','lifecycle-hook'];
@@ -42,6 +43,10 @@ const standalone = !installed && ['list', 'read', 'resume'].includes(argv[0]);
 let taskHub;
 if ((standalone || globalEntry) && !capture && !batch && argv.at(-2) === '--hub') {
   taskHub = argv.pop();
+  argv.pop();
+}
+const keepOlderChats = argv[0] === 'resume' && argv.length === 3 && argv[1] !== '--recycle' && argv[2] === '--no-archive';
+if (keepOlderChats) {
   argv.pop();
 }
 const manifest = path.join(userRoot, userManifest);
@@ -243,7 +248,8 @@ function show(id, ...options) {
   showTask(lookup(id), ...options);
 }
 
-function showTask({ info, fileName, text, archived, rev }, includeText = true, displayTitle, titleWarning, titlePending) {
+function showTask({ info, fileName, text, archived, rev, confirmResume, archiveCandidates, autoArchive, archiveWarning },
+  includeText = true, displayTitle, titleWarning, titlePending) {
   const id = info.id;
   const title = displayTitle ?? ('[' + id + '] ' + info.title);
   if (desktop && !capture && !info.numbered) {
@@ -251,6 +257,7 @@ function showTask({ info, fileName, text, archived, rev }, includeText = true, d
   }
   console.log(JSON.stringify({ title, task: info.task, session: info.id, rev, archived,
     file:fileName, titleWarning, titlePending, appTurn:info.appTurn, pendingTurn:info.pendingTurn,
+    confirmResume, archiveCandidates, autoArchive, archiveWarning,
     reviewFacts:needsFactReview(text) || undefined,
     reviewPending:hasPendingReview(text) || undefined }));
   if (includeText) {
@@ -393,7 +400,11 @@ async function showOpened(id, includeText, forceNew) {
   } catch (error) {
     warning = titleSyncWarning(error);
   }
-  show(id, includeText, undefined, warning);
+  const task = lookup(id);
+  if (forceNew && task.info.archiveOnSave && task.info.numbered && !warning) {
+    task.confirmResume = true;
+  }
+  showTask(task, includeText, undefined, warning);
 }
 
 async function openSession(mode, value, thread) {
@@ -428,6 +439,9 @@ function sessionInfo(title, previous, threadId, history, thread) {
   if (threadId) {
     info.threadId = threadId;
     info.codex = observe(thread, hash);
+    if (previous && installed && !keepOlderChats && uuid.test(threadId)) {
+      info.archiveOnSave = true;
+    }
   }
   if (history) {
     info.history = history;
@@ -541,7 +555,7 @@ function completeReview(answer) {
   // Reviewing an earlier turn must not count as a save of the current turn.
   const header = task.text.split('\n', 4).join('\n');
   writeCheckpoint(task, header + '\n' + next.body + '\n');
-  show(task.info.id, false);
+  return captureResult(task.info.id);
 }
 
 function save(id, expected, body) {
@@ -566,7 +580,7 @@ function currentRecord(key = hostKey) {
   return task;
 }
 
-// Only pass read_thread metadata on stdin. Never consume another thread's history, path or title.
+// Desktop commands always authenticate the active local caller first.
 function readDesktopThread() {
   requireValue(ag === null && uuid.test(hostKey), '缺少当前 Codex 会话标识或与其他客户端冲突。');
   let data;
@@ -906,23 +920,72 @@ async function reviewCurrent(client, task) {
   return { session, rev, ...result, thread: capture.through ? thread : undefined };
 }
 
+function archiveContext() {
+  return { workspace, workspaceFor, contains, sessions, checkPath, readInfo, boundSession, hostKey, uuid,
+    currentRecord, batchInitiator, savedTime, recordPath, write };
+}
+
+// Collect candidates under the progress lock. Contact the client after releasing it.
+function captureResult(id, displayTitle, titleWarning, { confirmed = false, titlePending } = {}) {
+  const task = lookup(id);
+  const { info } = task;
+  const saved = (capture?.['app-turn'] || capture?.through || capture?.['finish-review']) &&
+    (info.appTurn || info.history?.turnId);
+  let candidates;
+  if ((confirmed || saved) && info.archiveOnSave && !titleWarning) {
+    try {
+      const desktopTurn = confirmed ? app?.turns[0].id : info.appTurn;
+      candidates = prepareArchive(archiveContext(), task, { confirmed, desktopTurn });
+    } catch {
+      task.archiveWarning = '无法核实进度或旧会话绑定，已跳过归档。';
+    }
+  }
+  return { task, displayTitle, titleWarning, titlePending, candidates, confirmed };
+}
+
+async function showCapture(result, client) {
+  if (!result) {
+    return;
+  }
+  const { task, displayTitle, titleWarning, titlePending, candidates, confirmed } = result;
+  if (candidates?.length && task.info.archiveRev === task.rev) {
+    task.archiveCandidates = candidates;
+  } else if (candidates?.length) {
+    let connection;
+    try {
+      connection = client ?? await (await import('./codex.mjs')).connectCodex(3000, true);
+      task.autoArchive = await archivePrevious(archiveContext(), task, candidates, connection, confirmed);
+    } catch {
+      task.archiveWarning = '未能核实客户端的自动归档结果，已保留续接进度。';
+    } finally {
+      if (!client) {
+        connection?.close();
+      }
+    }
+  }
+  showTask(task, false, displayTitle, titleWarning, titlePending);
+}
+
 async function captureCurrent() {
   if (capture['review-facts']) {
     return console.log(JSON.stringify(reviewDetails(currentRecord()).report));
   }
   if (capture['finish-review']) {
     const answer = JSON.parse(fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
-    return locked(() => completeReview(answer));
+    return showCapture(await locked(() => completeReview(answer)));
   }
   if (desktop) {
-    return locked(async () => {
+    const result = await locked(async () => {
       const task = currentRecord();
       requireValue(task && task.rev === capture.rev, '会话未绑定或进度已更新，请重新核对。');
       const { observedTitle } = await import('./rename.mjs');
-      const result = observedTitle({ readInfo, recordPath, write, keepPreviousTitle }, task,
+      const { target, pending } = observedTitle({ readInfo, recordPath, write, keepPreviousTitle }, task,
         app.thread.title, capture.rename);
-      show(task.info.id, false, result.target, undefined, result.pending);
+      const turn = app.turns?.[0];
+      const confirmed = !pending && uuid.test(turn?.id) && turn.status === 'inProgress' && turn.completedAt === null;
+      return captureResult(task.info.id, target, undefined, { confirmed, titlePending:pending });
     });
+    return showCapture(result);
   }
   let appTurn;
   if (capture['app-turn'] !== undefined) {
@@ -959,7 +1022,7 @@ async function captureCurrent() {
     if (capture.history) {
       return console.log(JSON.stringify(reviewed));
     }
-    await locked(async () => {
+    const result = await locked(async () => {
       const task = currentRecord();
       requireValue(!reviewed || (reviewed.session === (task?.info.id ?? null) && reviewed.rev === (task?.rev ?? null)),
         '历史读取期间进度已变化，请重新核对。');
@@ -987,6 +1050,8 @@ async function captureCurrent() {
               const position = reviewed ? { history:reviewed.position, codex:observe(thread, hash) ?? task.info.codex }
                 : { appTurn };
               const updated = { ...task.info, ...position };
+              delete updated.archiveRev;
+              delete updated.archiveTurn;
               if (updated.pendingTurn && (reviewed?.coveredTurn === updated.pendingTurn ||
                   coversTurn(appTurn, updated.pendingTurn))) {
                 delete updated.pendingTurn;
@@ -1029,8 +1094,9 @@ async function captureCurrent() {
       if (agClient && (!task || sync || rename)) {
         return showAntigravityTitle(id, false);
       }
-      show(id, false, displayed, titleWarning);
+      return captureResult(id, displayed, titleWarning);
     });
+    await showCapture(result, client);
   } finally {
     client?.close();
   }
@@ -1062,8 +1128,12 @@ async function run([mode, ...args]) {
     return runAntigravity();
   }
   if (desktop) {
+    if (mode === 'archive-check' && args.length === 2 && args[0] === '--rev') {
+      const archiveTarget = desktopTarget(archiveContext(), readDesktopThread(), args[1]);
+      return console.log(JSON.stringify({ archiveTarget }));
+    }
     requireValue((mode === 'start' && args[0] === '--auto') || mode === 'resume' || capture,
-      '桌面客户端仅支持 start --auto、resume 或带 --rev 的 --rename、--sync-title。');
+      '桌面客户端仅支持 start --auto、resume、archive-check 或带 --rev 的 --rename、--sync-title。');
     app = readDesktopThread();
   }
   if (ag !== null) {
@@ -1108,6 +1178,14 @@ async function run([mode, ...args]) {
   if (capture) {
     return captureCurrent();
   }
+  if (mode === 'confirm-resume' && args.length === 2 && args[0] === '--rev' && installed && uuid.test(hostKey)) {
+    const result = await locked(() => {
+      const task = currentRecord();
+      requireValue(task && task.rev === args[1], '会话未绑定或进度已更新，请重新核对。');
+      return captureResult(task.info.id, undefined, undefined, { confirmed:true });
+    });
+    return showCapture(result);
+  }
   if (mode === 'renumber') {
     requireValue(args[0] === 'sessions', '重新编号会话请使用 renumber sessions。');
     const { renumber } = await import('./renumber.mjs');
@@ -1133,7 +1211,7 @@ async function run([mode, ...args]) {
     const body = c ?? fs.readFileSync(0, 'utf8');
     return locked(() => save(a, b, body));
   }
-  throw new Error('用法 start [--auto] "标题" | capture current session | capture all sessions [--archive] | resume 或 read 编号 | list [--sessions] [--archive] | list --recycle | read 或 resume --recycle KEY | save 编号 rev "摘要" | renumber sessions');
+  throw new Error('用法 start [--auto] "标题" | capture current session | capture all sessions [--archive] | resume 编号 [--no-archive] | read 编号 | list [--sessions] [--archive] | list --recycle | read 或 resume --recycle KEY | save 编号 rev "摘要" | renumber sessions');
 }
 
 try {
