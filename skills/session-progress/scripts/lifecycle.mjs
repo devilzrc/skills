@@ -22,6 +22,16 @@ function locations(file, id) {
   };
 }
 
+// A reopened Codex chat can use an extended Windows path. Only unwrap drive
+// paths that round-trip exactly, leaving UNC, devices and literal segments alone.
+function rolloutPath(file) {
+  if (process.platform !== 'win32' || typeof file !== 'string' || !file.startsWith('\\\\?\\')) {
+    return file;
+  }
+  const local = file.slice(4);
+  return /^[A-Za-z]:\\/.test(local) && path.toNamespacedPath(local) === file ? local : file;
+}
+
 function present(file) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) {
@@ -43,7 +53,7 @@ export function skipProgressPrompt(text) {
 // Only an identified writable request can create a marker. Missing evidence
 // still permits a warning, so distinguish unknown from an explicit opt-out.
 export function readOnlyTurn(event) {
-  const file = event.transcript_path;
+  const file = rolloutPath(event.transcript_path);
   if (!file || !event.turn_id) {
     return;
   }
@@ -98,10 +108,11 @@ export function observe(thread, hash) {
   if (!thread?.path || !nativeId.test(thread.id)) {
     return;
   }
-  const file = path.basename(thread.path);
+  const actual = rolloutPath(thread.path);
+  const file = path.basename(actual);
   const paths = locations(file, thread.id);
   try {
-    if (paths && Object.values(paths).some(p => path.relative(p, thread.path) === '' && present(p))) {
+    if (paths && Object.values(paths).some(p => path.relative(p, actual) === '' && present(p))) {
       return { file, profile: hash(home) };
     }
   } catch {
@@ -113,8 +124,9 @@ export function rolloutArchived(thread) {
   if (!thread.path) {
     return;
   }
-  const paths = locations(path.basename(thread.path), thread.id);
-  if (paths && Object.values(paths).some(file => path.relative(file, thread.path) === '')) {
+  const actual = rolloutPath(thread.path);
+  const paths = locations(path.basename(actual), thread.id);
+  if (paths && Object.values(paths).some(file => path.relative(file, actual) === '')) {
     const state = visible(paths);
     if (state === 'active' || state === 'archive') {
       return state === 'archive';

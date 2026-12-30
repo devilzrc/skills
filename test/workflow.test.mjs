@@ -1764,6 +1764,21 @@ test('automatic lifecycle detaches every task index before manual cleanup', t=>{
   assert.equal(command('','list')[0].title,'New');
 });
 
+test('Codex recognizes reopened rollout paths only in the expected session directory', t => {
+  const {home,ids,state,set,persist,command,sync} = lifecycleFixture(t);
+  const [id] = ids;
+  set(id,'archive');
+  const archived = state[id].path;
+  state[id].path = path.toNamespacedPath(path.join(home,path.basename(archived)));
+  persist();
+  command(id,...capture,'--title','Reopened','--summary','Keep');
+  assert.deepEqual(sync(),[]);
+
+  state[id].path = path.toNamespacedPath(archived);
+  persist();
+  assert.deepEqual(sync(),[{task:1,from:'active',to:'archive'}]);
+});
+
 test('an unavailable client or an unverified thread cannot trigger recycling', t=>{
   const {ids,set,first,state,persist,sync,readTask,command}=lifecycleFixture(t);
   first();
@@ -3663,6 +3678,7 @@ test('Codex defers missing saves to the next eligible prompt in the same chat ac
   const dir = path.join(home,'.codex/sessions/2026/12/25');
   fs.mkdirSync(dir,{recursive:true});
   const file = path.join(dir,'rollout-2026-12-25T23-00-00-'+thread+'.jsonl');
+  const reopened = {transcript_path:path.toNamespacedPath(file)};
   const record = path.join(project,'.scratch/progress/.sessions/1.json');
   const local = (...args) => json(execute(project,[entry,...args],{thread}));
   const created = local('start','Private title');
@@ -3684,18 +3700,27 @@ test('Codex defers missing saves to the next eligible prompt in the same chat ac
   assert.deepEqual(stop(),{});
   log('只讨论问题，本轮不留档');
   assert.deepEqual(stop(),{});
+  assert.deepEqual(stop(reopened),{});
   log('wrong turn',next);
   assert.deepEqual(stop(),missedSaveNotice);
   assert.equal(read(record),untouched);
 
   log('private question');
+  const outside = path.join(home,path.basename(file));
+  fs.copyFileSync(file,outside);
+  assert.deepEqual(stop({transcript_path:path.toNamespacedPath(outside)}),missedSaveNotice);
+  if (process.platform === 'win32') {
+    const literal = path.toNamespacedPath(dir) + '\\other\\..\\' + path.basename(file);
+    assert.deepEqual(stop({transcript_path:literal}),missedSaveNotice);
+  }
+  assert.equal(read(record),untouched);
   const lock = path.join(path.dirname(record),'write.lock');
   fs.writeFileSync(lock,process.pid+'@'+hostname());
   assert.deepEqual(stop(),missedSaveNotice);
   assert.equal(read(record),untouched);
   assert.equal(read(lock),process.pid+'@'+hostname());
   fs.unlinkSync(lock);
-  assert.deepEqual(stop(),missedSaveNotice);
+  assert.deepEqual(stop(reopened),missedSaveNotice);
   const queued = read(record);
   assert.deepEqual(JSON.parse(queued),{...JSON.parse(untouched),pendingTurn:turn});
   assert.equal(local(...capture).pendingTurn,turn);
